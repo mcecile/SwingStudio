@@ -93,6 +93,10 @@ public partial class MainWindow : Window
     private bool _restartingCameras;
     private Stopwatch? _resumedAt;
     private bool _inUseDialogShown;
+    private const int MaxStallReopens = 2;
+    private static readonly TimeSpan StallReopenWindow = TimeSpan.FromMinutes(5);
+    private readonly List<DateTime> _stallReopensA = [];
+    private readonly List<DateTime> _stallReopensB = [];
     private bool _previewAFailed;
     private bool _previewBFailed;
 
@@ -104,8 +108,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         AppVersion.Text = ProductVersion();
         Log.Info($"Settings: session folder {_settings.SessionFolder}, keep {NormalizedSwingsToKeep()} unsaved, capture {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, trigger {TriggerSources.Normalize(_settings.TriggerSource)}, threshold {_settings.TriggerThreshold}, window {_settings.SecondsBeforeImpact:0.0} s before / {_settings.SecondsAfterImpact:0.0} s after.");
-        _previewA = new CameraPreview("Camera A", Dispatcher, ShowFrameA, message => ShowPreviewError(true, message), () => OnCameraStalled());
-        _previewB = new CameraPreview("Camera B", Dispatcher, ShowFrameB, message => ShowPreviewError(false, message), () => OnCameraStalled());
+        _previewA = new CameraPreview("Camera A", Dispatcher, ShowFrameA, message => ShowPreviewError(true, message), () => OnCameraStalled(true));
+        _previewB = new CameraPreview("Camera B", Dispatcher, ShowFrameB, message => ShowPreviewError(false, message), () => OnCameraStalled(false));
         _bufferTimer.Tick += (_, _) => ShowBufferStatus();
         _bufferTimer.Start();
         _resumeTimer.Tick += (_, _) => RetryResumeRecovery();
@@ -758,7 +762,7 @@ public partial class MainWindow : Window
         RequestCameraRestart("Reopening the cameras after sleep.");
     }
 
-    private void OnCameraStalled()
+    private void OnCameraStalled(bool isA)
     {
         if (_closing || _suspended || _inUseDialogShown)
         {
@@ -771,6 +775,20 @@ public partial class MainWindow : Window
             return;
         }
 
+        var label = isA ? "Camera A" : "Camera B";
+        var reopens = isA ? _stallReopensA : _stallReopensB;
+        var now = DateTime.UtcNow;
+        reopens.RemoveAll(time => now - time > StallReopenWindow);
+        if (reopens.Count < MaxStallReopens)
+        {
+            reopens.Add(now);
+            Log.Warn($"{label} stalled. Reopening it ({reopens.Count} of {MaxStallReopens} in {StallReopenWindow.TotalMinutes:0} minutes).");
+            StatusDetail.Text = $"Reopening {label}…";
+            ApplyPane(isA);
+            return;
+        }
+
+        Log.Warn($"{label} stalled again after {MaxStallReopens} reopens.");
         _inUseDialogShown = true;
         var pathA = _settings.CameraADevicePath;
         var pathB = _settings.CameraBDevicePath;
@@ -2089,7 +2107,7 @@ public partial class MainWindow : Window
         {
             _restartAttempts = 0;
             _inUseDialogShown = false;
-            if (StatusDetail.Text is "The cameras stayed at a low frame rate." or "Restarting cameras…")
+            if (StatusDetail.Text is "The cameras stayed at a low frame rate." or "Restarting cameras…" or "Reopening Camera A…" or "Reopening Camera B…")
             {
                 StatusDetail.Text = "";
             }

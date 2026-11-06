@@ -179,7 +179,8 @@ public sealed class LaunchMonitorWatcher : IDisposable
 
     private static bool IsCandidate(NetworkInterface nic)
     {
-        if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel)
+        // The ProTee unit is wired; Wi-Fi also self-assigns a 169.254 address when it has no network.
+        if (nic.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel or NetworkInterfaceType.Wireless80211)
         {
             return false;
         }
