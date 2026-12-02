@@ -36,6 +36,12 @@ public sealed class SwingSession
 
     public double? ContactMs { get; set; }
 
+    public double? TempoStartMs { get; set; }
+
+    public double? TempoTopMs { get; set; }
+
+    public double? TempoImpactMs { get; set; }
+
     public string? Name { get; set; }
 
     public bool Saved { get; set; }

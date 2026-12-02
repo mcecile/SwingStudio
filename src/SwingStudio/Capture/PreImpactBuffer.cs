@@ -18,7 +18,7 @@ public sealed class FrameRing : IDisposable
 
     public void Add(double timeMs, Mat source, double windowSeconds)
     {
-        var copy = source.Clone();
+        var copy = ToBufferedGray(source);
         lock (_gate)
         {
             if (_disposed)
@@ -68,7 +68,7 @@ public sealed class FrameRing : IDisposable
                     continue;
                 }
 
-                slice.Frames.Add(new TimedFrame(frame.TimeMs, frame.Frame.Clone()));
+                slice.Frames.Add(frame.Retain());
             }
         }
 
@@ -96,11 +96,56 @@ public sealed class FrameRing : IDisposable
     {
         while (_frames.Count > 0 && _frames.Peek().TimeMs < cutoffMs)
         {
-            _frames.Dequeue().Frame.Dispose();
+            _frames.Dequeue().Release();
         }
     }
 
-    internal readonly record struct TimedFrame(double TimeMs, Mat Frame);
+    private static Mat ToBufferedGray(Mat source)
+    {
+        if (source.Channels() == 1)
+        {
+            return source.Clone();
+        }
+
+        var gray = new Mat();
+        Cv2.CvtColor(source, gray, source.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
+        return gray;
+    }
+
+    internal sealed class SharedMat(Mat frame)
+    {
+        private int _refCount = 1;
+
+        public Mat Frame { get; } = frame;
+
+        public SharedMat AddRef()
+        {
+            Interlocked.Increment(ref _refCount);
+            return this;
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                Frame.Dispose();
+            }
+        }
+    }
+
+    internal readonly record struct TimedFrame(double TimeMs, SharedMat Shared)
+    {
+        public TimedFrame(double timeMs, Mat frame)
+            : this(timeMs, new SharedMat(frame))
+        {
+        }
+
+        public Mat Frame => Shared.Frame;
+
+        public TimedFrame Retain() => new(TimeMs, Shared.AddRef());
+
+        public void Release() => Shared.Release();
+    }
 }
 
 public sealed class FrameSlice : IDisposable
@@ -111,7 +156,7 @@ public sealed class FrameSlice : IDisposable
     {
         foreach (var frame in Frames)
         {
-            frame.Frame.Dispose();
+            frame.Release();
         }
 
         Frames.Clear();

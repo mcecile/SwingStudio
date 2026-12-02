@@ -122,16 +122,15 @@ public partial class MainWindow : Window
         CameraBDraw.SizeChanged += (_, _) => RedrawDrawings();
         UpdateDrawButtons();
         PlaybackSlider.AddHandler(
-            UIElement.PreviewMouseLeftButtonDownEvent,
-            new System.Windows.Input.MouseButtonEventHandler((_, _) => _scrubbing = true),
-            true);
+            System.Windows.Controls.Primitives.Thumb.DragStartedEvent,
+            new System.Windows.Controls.Primitives.DragStartedEventHandler((_, _) => _scrubbing = true));
         PlaybackSlider.AddHandler(
-            UIElement.PreviewMouseLeftButtonUpEvent,
-            new System.Windows.Input.MouseButtonEventHandler((_, _) => _scrubbing = false),
-            true);
+            System.Windows.Controls.Primitives.Thumb.DragCompletedEvent,
+            new System.Windows.Controls.Primitives.DragCompletedEventHandler((_, _) => _scrubbing = false));
         PlaybackSlider.LostMouseCapture += (_, _) => _scrubbing = false;
         Loaded += (_, _) => PlayBrandSwoop();
         ShowTransport();
+        InitializeTempo();
         ShowMicrophone();
         ApplyTriggerSource();
         RestoreLayout();
@@ -160,6 +159,7 @@ public partial class MainWindow : Window
             _playbackA = null;
             _playbackB = null;
             _levelMeter.Dispose();
+            _tempoTones.Dispose();
             _previewA.Dispose();
             _previewB.Dispose();
             _framesA.Dispose();
@@ -457,6 +457,14 @@ public partial class MainWindow : Window
 
     private void ApplyMicrophoneLevel()
     {
+        if (IsLaunchMonitor)
+        {
+            _levelMeter.Stop();
+            _audio.Clear();
+            MicrophoneLevel.Value = 0;
+            return;
+        }
+
         var choice = MicrophoneList.SelectedItem as MicrophoneChoice;
         var deviceId = choice?.Id;
         if (string.IsNullOrEmpty(deviceId))
@@ -515,7 +523,7 @@ public partial class MainWindow : Window
 
         MicrophoneLevel.Value = level;
         var below = level < _settings.TriggerThreshold;
-        if (_calibrating || IsLaunchMonitor || _strikeActive || _opening || _drawTool is not null)
+        if (_calibrating || IsLaunchMonitor || _strikeActive || _opening)
         {
             _levelWasBelow = below;
             return;
@@ -537,9 +545,14 @@ public partial class MainWindow : Window
 
     private void ArmStrike(double nowMs, string reason)
     {
-        if (_closing || _calibrating || _strikeActive || _opening || _drawTool is not null)
+        if (_closing || _calibrating || _strikeActive || _opening)
         {
             return;
+        }
+
+        if (_drawTool is not null)
+        {
+            ExitDrawMode();
         }
 
         if (_showingTake)
@@ -575,17 +588,13 @@ public partial class MainWindow : Window
                 StatusDetail.Text = "";
             }
 
-            if (string.IsNullOrEmpty(_levelMeter.DeviceId))
-            {
-                SetMicrophoneStatus(ChooseMicrophoneStatus);
-            }
-            else
-            {
-                SetMicrophoneStatus(null);
-            }
-
+            ApplyMicrophoneLevel();
             return;
         }
+
+        _levelMeter.Stop();
+        _audio.Clear();
+        MicrophoneLevel.Value = 0;
 
         var state = _launchMonitor.Start(() =>
         {
@@ -664,6 +673,7 @@ public partial class MainWindow : Window
         var stoppedA = _previewA.Stop();
         var stoppedB = _previewB.Stop();
         _levelMeter.Stop();
+        _tempoTones.Reset();
         _launchMonitor.Stop();
         Log.Info(stoppedA && stoppedB ? "Capture stopped for sleep." : "Capture did not fully stop before sleep.");
     }
@@ -700,7 +710,7 @@ public partial class MainWindow : Window
             RequestCameraRestart("The cameras were not ready after sleep.");
         }
 
-        if (!string.IsNullOrEmpty(_settings.MicrophoneDeviceId) && string.IsNullOrEmpty(_levelMeter.DeviceId))
+        if (!IsLaunchMonitor && !string.IsNullOrEmpty(_settings.MicrophoneDeviceId) && string.IsNullOrEmpty(_levelMeter.DeviceId))
         {
             _levelMeter.Stop();
             _audio.Clear();
@@ -730,7 +740,7 @@ public partial class MainWindow : Window
             return false;
         }
 
-        if (!string.IsNullOrEmpty(_settings.MicrophoneDeviceId) && string.IsNullOrEmpty(_levelMeter.DeviceId))
+        if (!IsLaunchMonitor && !string.IsNullOrEmpty(_settings.MicrophoneDeviceId) && string.IsNullOrEmpty(_levelMeter.DeviceId))
         {
             return false;
         }
@@ -757,14 +767,18 @@ public partial class MainWindow : Window
 
         _levelMeter.Stop();
         _audio.Clear();
-        ShowMicrophone();
+        if (!IsLaunchMonitor)
+        {
+            ShowMicrophone();
+        }
+
         ApplyTriggerSource();
         RequestCameraRestart("Reopening the cameras after sleep.");
     }
 
     private void OnCameraStalled(bool isA)
     {
-        if (_closing || _suspended || _inUseDialogShown)
+        if (_closing || _suspended || _inUseDialogShown || _restartingCameras)
         {
             return;
         }
@@ -862,14 +876,24 @@ public partial class MainWindow : Window
 
         _restartAttempts++;
         _restartingCameras = true;
-        Log.Warn(reason);
+        Log.Info(reason);
         RestartCameras();
     }
 
     private void RestartCameras()
     {
-        _previewA.Stop();
-        _previewB.Stop();
+        var canRestartDevice = CameraDeviceRestart.CanRestart();
+        if (canRestartDevice)
+        {
+            _previewA.Stop();
+            _previewB.Stop();
+        }
+        else
+        {
+            _previewA.BeginStop();
+            _previewB.BeginStop();
+        }
+
         StatusDetail.Text = "Restarting cameras…";
         var pathA = _settings.CameraADevicePath;
         var pathB = _settings.CameraBDevicePath;
@@ -878,17 +902,21 @@ public partial class MainWindow : Window
         Task.Run(() =>
         {
             var restarted = false;
-            if (!string.IsNullOrEmpty(pathA))
+            if (canRestartDevice)
             {
-                restarted = CameraDeviceRestart.Restart(pathA) is not null;
+                if (!string.IsNullOrEmpty(pathA))
+                {
+                    restarted = CameraDeviceRestart.Restart(pathA) is not null;
+                }
+
+                if (!string.IsNullOrEmpty(pathB) && !string.Equals(pathA, pathB, StringComparison.OrdinalIgnoreCase))
+                {
+                    restarted |= CameraDeviceRestart.Restart(pathB) is not null;
+                }
+
+                Thread.Sleep(1000);
             }
 
-            if (!string.IsNullOrEmpty(pathB) && !string.Equals(pathA, pathB, StringComparison.OrdinalIgnoreCase))
-            {
-                restarted |= CameraDeviceRestart.Restart(pathB) is not null;
-            }
-
-            Thread.Sleep(1000);
             var found = false;
             for (var attempt = 0; attempt < 20 && !_closing; attempt++)
             {
@@ -908,11 +936,11 @@ public partial class MainWindow : Window
                 Thread.Sleep(500);
             }
 
-            Dispatcher.BeginInvoke(() => FinishCameraRestart(found, restarted));
+            Dispatcher.BeginInvoke(() => FinishCameraRestart(found, restarted, canRestartDevice));
         });
     }
 
-    private void FinishCameraRestart(bool found, bool restarted)
+    private void FinishCameraRestart(bool found, bool restarted, bool attemptedDeviceRestart)
     {
         _restartingCameras = false;
         if (_closing || _suspended)
@@ -920,7 +948,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (!restarted)
+        if (attemptedDeviceRestart && !restarted)
         {
             Log.Warn("Windows would not restart the cameras.");
             StatusDetail.Text = "Windows would not restart the cameras.";
@@ -1058,7 +1086,7 @@ public partial class MainWindow : Window
                 FramesPerSecond = _settings.CaptureFramesPerSecond,
                 FourCc = _settings.CaptureFourCc
             },
-            MicrophoneDeviceId = _settings.MicrophoneDeviceId,
+            MicrophoneDeviceId = IsLaunchMonitor ? null : _settings.MicrophoneDeviceId,
             SessionRoot = _settings.SessionFolder
         };
 
@@ -1094,7 +1122,7 @@ public partial class MainWindow : Window
 
         var pending = _pendingTakes.Dequeue();
         _writing = true;
-        Task.Run(() =>
+        var writerThread = new Thread(() =>
         {
             try
             {
@@ -1109,7 +1137,13 @@ public partial class MainWindow : Window
                 Log.Error($"Saving take {pending.Session.FolderPath} failed.", ex);
                 Dispatcher.BeginInvoke(() => FinishWrite(pending, ex));
             }
-        });
+        })
+        {
+            IsBackground = true,
+            Name = "TakeWriter",
+            Priority = ThreadPriority.BelowNormal
+        };
+        writerThread.Start();
     }
 
     private void FinishWrite(PendingTake pending, Exception? error)
@@ -1168,6 +1202,7 @@ public partial class MainWindow : Window
         _lastTakeFolder = pending.Session.FolderPath;
         _loadedFolder = pending.Session.FolderPath;
         LoadDrawings();
+        LoadTempo(pending.Session.ContactMs);
         RefreshSwingList();
         StartPlayback(pending.FramesA, pending.FramesB, pending.WindowStart);
     }
@@ -1218,6 +1253,8 @@ public partial class MainWindow : Window
         _playbackWindowStart = windowStart;
         _takeLengthMs = length;
         _enhancePlayback = enhancePlayback;
+        UpdateTempoControls();
+        RedrawTempoMarkers();
         return true;
     }
 
@@ -1275,6 +1312,7 @@ public partial class MainWindow : Window
                     _loadedFolder = folder;
                     _lastTakeFolder = folder;
                     LoadDrawings();
+                    LoadTempo(loaded.ContactMs);
                     _opening = false;
                     PauseAtStart();
                 });
@@ -1346,7 +1384,8 @@ public partial class MainWindow : Window
         }
 
         ExitDrawMode();
-        ResumePlayback(fromStart: !_showingTake);
+        var startFromBeginning = !_showingTake || _playheadMs >= _takeLengthMs - 20 || ShouldRestartFromBeginningOnPlay();
+        ResumePlayback(fromStart: startFromBeginning);
     }
 
     private void BackFrame_Click(object sender, RoutedEventArgs e) => StepFrame(-1);
@@ -1450,6 +1489,7 @@ public partial class MainWindow : Window
 
     private void ResumePlayback(bool fromStart)
     {
+        _scrubbing = false;
         if (fromStart)
         {
             _replayCount = NormalizedReplayCount();
@@ -1470,6 +1510,7 @@ public partial class MainWindow : Window
         _saving = false;
         StatusDetail.Text = ReplayStatus();
         _playbackStamp = _playbackClock.Elapsed.TotalMilliseconds;
+        ResetPlaybackTempoCues(fromStart);
         _playbackTimer.Start();
         ShowCurrentFrame();
         ShowPlaybackControls();
@@ -1492,6 +1533,7 @@ public partial class MainWindow : Window
         _playbackStamp = elapsed;
         _previousPlayheadMs = _playheadMs;
         _playheadMs += delta * PlaybackRate();
+        CheckPlaybackTempoCues(_previousPlayheadMs, _playheadMs);
         if (_playheadMs > _takeLengthMs)
         {
             _replayIndex++;
@@ -1506,6 +1548,7 @@ public partial class MainWindow : Window
             _shownA = -1;
             _shownB = -1;
             StatusDetail.Text = ReplayStatus();
+            ResetPlaybackTempoCues(fromStart: true);
         }
 
         ShowCurrentFrame();
@@ -1538,6 +1581,7 @@ public partial class MainWindow : Window
     {
         _playing = false;
         _showingTake = false;
+        _scrubbing = false;
         _playbackTimer.Stop();
         _playbackClock.Stop();
         _playheadMs = 0;
@@ -1983,7 +2027,7 @@ public partial class MainWindow : Window
         var gear = isA ? CameraASettings : CameraBSettings;
         var tools = isA ? CameraATools : CameraBTools;
         var ring = isA ? _framesA : _framesB;
-        preview.Stop();
+        preview.BeginStop();
         ring.Clear();
         image.Source = null;
         stats.Text = "";

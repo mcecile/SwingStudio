@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using OpenCvSharp;
 
 namespace SwingStudio.Capture;
@@ -7,15 +8,25 @@ public static class FrameLook
 {
     public const double Gamma = 0.72;
 
-    private static readonly byte[] LutBytes = BuildLut(Gamma);
-    private static readonly Mat Lut = Mat.FromPixelData(1, 256, MatType.CV_8UC1, LutBytes);
+    private static readonly Mat Lut = BuildLutMat(Gamma);
 
     public static Mat ApplyGray(Mat frame)
     {
-        using var gray = ToGray(frame);
         var lifted = new Mat();
-        Cv2.LUT(gray, Lut, lifted);
+        ApplyGray(frame, lifted);
         return lifted;
+    }
+
+    public static void ApplyGray(Mat frame, Mat destination)
+    {
+        if (frame.Channels() == 1)
+        {
+            Cv2.LUT(frame, Lut, destination);
+            return;
+        }
+
+        using var gray = ToGray(frame);
+        Cv2.LUT(gray, Lut, destination);
     }
 
     public static Mat ApplyBgr(Mat frame)
@@ -24,6 +35,12 @@ public static class FrameLook
         var color = new Mat();
         Cv2.CvtColor(gray, color, ColorConversionCodes.GRAY2BGR);
         return color;
+    }
+
+    public static void ApplyBgr(Mat frame, Mat grayBuffer, Mat destination)
+    {
+        ApplyGray(frame, grayBuffer);
+        Cv2.CvtColor(grayBuffer, destination, ColorConversionCodes.GRAY2BGR);
     }
 
     private static Mat ToGray(Mat frame)
@@ -36,6 +53,14 @@ public static class FrameLook
         var gray = new Mat();
         Cv2.CvtColor(frame, gray, frame.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
         return gray;
+    }
+
+    private static Mat BuildLutMat(double gamma)
+    {
+        var bytes = BuildLut(gamma);
+        var mat = new Mat(1, 256, MatType.CV_8UC1);
+        Marshal.Copy(bytes, 0, mat.Data, bytes.Length);
+        return mat;
     }
 
     private static byte[] BuildLut(double gamma)

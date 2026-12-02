@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 
 namespace SwingStudio.Capture;
 
@@ -6,6 +7,19 @@ internal static class CameraDeviceRestart
 {
     private const int DeviceIdLength = 200;
     private const uint DisableUiNotOk = 0x4;
+
+    public static bool CanRestart()
+    {
+        try
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public static string? Restart(string devicePath)
     {

@@ -112,6 +112,15 @@ public static class SwingCatalog
         WriteSession(folder, session);
     }
 
+    public static void SaveTempo(string folder, double? startMs, double? topMs, double? impactMs)
+    {
+        var session = ReadSession(folder) ?? throw new IOException("This swing could not be read.");
+        session.TempoStartMs = startMs is double s ? Math.Round(s, 1) : null;
+        session.TempoTopMs = topMs is double t ? Math.Round(t, 1) : null;
+        session.TempoImpactMs = impactMs is double i ? Math.Round(i, 1) : null;
+        WriteSession(folder, session);
+    }
+
     public static SwingSession? ReadSession(string folder)
     {
         var manifest = Path.Combine(folder, SwingSession.ManifestFileName);

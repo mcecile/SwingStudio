@@ -43,7 +43,7 @@ public sealed class AppSettings
 
     public int TriggerThreshold { get; set; } = 50;
 
-    public double SecondsBeforeImpact { get; set; } = 1.0;
+    public double SecondsBeforeImpact { get; set; } = 1.5;
 
     public double SecondsAfterImpact { get; set; } = 0.5;
 
@@ -70,4 +70,10 @@ public sealed class AppSettings
 
     /// <summary>Serial port of the pressure plate. The foot map and weight transfer panes stay hidden until it is set.</summary>
     public string? PressurePlatePort { get; set; }
+
+    /// <summary>Selected Tour Tempo target preset, e.g. "24/8".</summary>
+    public string TempoPreset { get; set; } = "24/8";
+
+    /// <summary>Play 3-tone Tour Tempo audio cues during swing replay.</summary>
+    public bool TempoTonesEnabled { get; set; } = true;
 }

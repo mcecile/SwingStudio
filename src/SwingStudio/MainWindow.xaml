@@ -9,7 +9,8 @@
         MinWidth="800"
         WindowStartupLocation="CenterScreen"
         Icon="Assets/SwingStudio.ico"
-        Background="#1E1E1E">
+        Background="#1E1E1E"
+        PreviewKeyDown="Window_PreviewKeyDown">
     <Window.Resources>
         <SolidColorBrush x:Key="ChromeOrange" Color="#FF9A1F" />
         <DropShadowEffect x:Key="OrangeGlow" po:Freeze="True" Color="#FF6A00" BlurRadius="10" ShadowDepth="0" Opacity="0.66" />
@@ -163,6 +164,43 @@
                 </Setter.Value>
             </Setter>
         </Style>
+        <Style x:Key="TempoPillButton" TargetType="Button">
+            <Setter Property="Foreground" Value="#E6E6E6" />
+            <Setter Property="Background" Value="#232323" />
+            <Setter Property="BorderBrush" Value="#484848" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="10,4" />
+            <Setter Property="Margin" Value="2,0" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Chrome"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="4"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#363636" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Chrome" Property="Background" Value="#444444" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Foreground" Value="#6E6E6E" />
+                                <Setter Property="Cursor" Value="Arrow" />
+                                <Setter TargetName="Chrome" Property="Opacity" Value="0.6" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="SliderBar" TargetType="RepeatButton">
             <Setter Property="IsTabStop" Value="False" />
             <Setter Property="Focusable" Value="False" />
@@ -299,6 +337,13 @@
                         <TextBlock Text="Replay" FontSize="11" HorizontalAlignment="Center" />
                     </StackPanel>
                 </Button>
+                <Button x:Name="TempoButton" Style="{StaticResource ToolButton}" MinWidth="92" Click="TempoToggle_Click" AutomationProperties.Name="Tempo">
+                    <StackPanel>
+                        <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="20" Text="&#xE916;" HorizontalAlignment="Center" />
+                        <TextBlock x:Name="TempoButtonValue" Text="24/8" FontSize="13" FontWeight="SemiBold" Margin="0,6,0,0" HorizontalAlignment="Center" />
+                        <TextBlock Text="Tempo" FontSize="11" HorizontalAlignment="Center" />
+                    </StackPanel>
+                </Button>
                 <Button Style="{StaticResource ToolButton}" Click="Settings_Click" AutomationProperties.Name="Settings">
                     <StackPanel>
                         <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="20" Text="&#xE713;" HorizontalAlignment="Center" />
@@ -320,6 +365,7 @@
         <Grid Grid.Row="0">
             <Grid.RowDefinitions>
                 <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
             </Grid.RowDefinitions>
         <Grid x:Name="VideoSplit" Grid.Row="0">
@@ -437,9 +483,69 @@
                             <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="16" Text="&#xE76C;" />
                         </Button>
                     </StackPanel>
-                    <Slider x:Name="PlaybackSlider" Style="{StaticResource PlaybackSlider}" Margin="12,0,4,0" VerticalAlignment="Center" Minimum="0" Maximum="1"
-                            IsEnabled="False" IsMoveToPointEnabled="True" ValueChanged="PlaybackSlider_ValueChanged"
-                            AutomationProperties.Name="Playback position" />
+                    <Grid Margin="12,0,4,0" VerticalAlignment="Center">
+                        <Canvas x:Name="TempoTrackMarkers" Height="22" IsHitTestVisible="False" VerticalAlignment="Center" />
+                        <Slider x:Name="PlaybackSlider" Style="{StaticResource PlaybackSlider}" VerticalAlignment="Center" Minimum="0" Maximum="1"
+                                IsEnabled="False" IsMoveToPointEnabled="True" ValueChanged="PlaybackSlider_ValueChanged"
+                                AutomationProperties.Name="Playback position" />
+                    </Grid>
+                </DockPanel>
+            </Border>
+            <Border x:Name="TempoBar" Grid.Row="2" Visibility="Collapsed" Margin="0,6,0,0" Padding="10,6" Background="#252526" BorderBrush="#3A3A3A" BorderThickness="1" CornerRadius="4">
+                <DockPanel LastChildFill="True">
+                    <StackPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="Target" Foreground="#B0B0B0" FontSize="12" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <ComboBox x:Name="TempoPresetList" Width="114" VerticalAlignment="Center"
+                                  SelectionChanged="TempoPresetList_SelectionChanged"
+                                  AutomationProperties.Name="Tour Tempo target" />
+                        <Button x:Name="TempoPreviewButton" Style="{StaticResource TempoPillButton}" Margin="6,0,12,0"
+                                Click="TempoPreview_Click" ToolTip="Toggle continuous target Tour Tempo loop" AutomationProperties.Name="Hear target tempo">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="TempoPreviewIcon" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE767;" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{StaticResource ChromeOrange}" />
+                                <TextBlock x:Name="TempoPreviewLabel" Text="Hear" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+                        <StackPanel VerticalAlignment="Center" Margin="0,0,12,0">
+                            <TextBlock x:Name="TempoReadout" Text="Nudge to impact (←/→), press Enter" Foreground="#E6E6E6" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Right" />
+                            <TextBlock x:Name="TempoDetail" Text="" Foreground="#9E9E9E" FontSize="11" HorizontalAlignment="Right" />
+                        </StackPanel>
+                        <Button x:Name="TempoTonesButton" Style="{StaticResource TempoPillButton}" Click="TempoTones_Click"
+                                ToolTip="Play 3-tone Tour Tempo cues during replay" AutomationProperties.Name="Replay tempo tones">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="TempoTonesIcon" FontFamily="Segoe MDL2 Assets" FontSize="13" Text="&#xE767;" VerticalAlignment="Center" Margin="0,0,5,0" />
+                                <TextBlock x:Name="TempoTonesLabel" Text="Tones On" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Center">
+                        <Button x:Name="TempoImpactStep" Style="{StaticResource TempoPillButton}" Click="TempoStep_Click" Tag="impact"
+                                ToolTip="Jump to Impact (step 1)" AutomationProperties.Name="Impact checkpoint">
+                            <TextBlock x:Name="TempoImpactText" Text="① Impact" />
+                        </Button>
+                        <TextBlock Text="▸" Foreground="#6E6E6E" VerticalAlignment="Center" Margin="3,0" />
+                        <Button x:Name="TempoTopStep" Style="{StaticResource TempoPillButton}" Click="TempoStep_Click" Tag="top"
+                                ToolTip="Jump to Top of Backswing (step 2)" AutomationProperties.Name="Top checkpoint">
+                            <TextBlock x:Name="TempoTopText" Text="② Top" />
+                        </Button>
+                        <TextBlock Text="▸" Foreground="#6E6E6E" VerticalAlignment="Center" Margin="3,0" />
+                        <Button x:Name="TempoStartStep" Style="{StaticResource TempoPillButton}" Click="TempoStep_Click" Tag="start"
+                                ToolTip="Jump to Takeaway / Start (step 3)" AutomationProperties.Name="Start checkpoint">
+                            <TextBlock x:Name="TempoStartText" Text="③ Start" />
+                        </Button>
+                        <Button x:Name="TempoSetButton" Style="{StaticResource TempoPillButton}" Margin="10,0,2,0" Padding="12,4"
+                                Background="#3D2A14" BorderBrush="{StaticResource ChromeOrange}" Foreground="{StaticResource ChromeOrange}" FontWeight="SemiBold"
+                                Click="TempoSet_Click" ToolTip="Mark current frame and jump back to next step (Enter)" AutomationProperties.Name="Set checkpoint">
+                            <TextBlock x:Name="TempoSetLabel" Text="Set Impact" />
+                        </Button>
+                        <Button x:Name="TempoClearButton" Style="{StaticResource TempoPillButton}" Margin="4,0,0,0"
+                                Click="TempoClear_Click" ToolTip="Clear tempo markers for this swing" AutomationProperties.Name="Reset tempo">
+                            <TextBlock Text="Reset" Foreground="#B0B0B0" />
+                        </Button>
+                    </StackPanel>
                 </DockPanel>
             </Border>
         </Grid>

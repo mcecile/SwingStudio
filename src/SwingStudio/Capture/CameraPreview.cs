@@ -15,15 +15,15 @@ public sealed class CameraPreview : IDisposable
     private readonly Action<string> _onError;
     private readonly Action _onStalled;
     private readonly string _label;
+    private readonly SemaphoreSlim _captureGate = new(1, 1);
     private Thread? _thread;
     private int _generation;
-    private volatile bool _stop;
     private volatile bool _showSettings;
     private Action<IReadOnlyDictionary<string, double>>? _onSettingsSaved;
-    private Action<Mat>? _onCaptured;
     private double _measuredFps;
     private VideoCapture? _dialogCapture;
     private Mat? _dialogFrame;
+    private Action<Mat>? _dialogOnCaptured;
     private int _dialogGeneration;
     private TimerProc? _dialogTimer;
     private nuint _dialogTimerId;
@@ -41,19 +41,18 @@ public sealed class CameraPreview : IDisposable
 
     public void Start(int index, int width, int height, double framesPerSecond, string fourCc, string? devicePath, IReadOnlyDictionary<string, double>? controls, Action<Mat>? onCaptured = null)
     {
-        Stop();
-        _stop = false;
         _showSettings = false;
         _reportedSlow = false;
-        _onCaptured = onCaptured;
         var generation = Interlocked.Increment(ref _generation);
-        _thread = new Thread(() => CaptureLoop(index, width, height, framesPerSecond, fourCc, devicePath, controls, generation))
+        var thread = new Thread(() => CaptureLoop(index, width, height, framesPerSecond, fourCc, devicePath, controls, onCaptured, generation))
         {
             IsBackground = true,
-            Name = "CameraPreview"
+            Name = "CameraPreview",
+            Priority = ThreadPriority.AboveNormal
         };
-        _thread.SetApartmentState(ApartmentState.STA);
-        _thread.Start();
+        thread.SetApartmentState(ApartmentState.STA);
+        _thread = thread;
+        thread.Start();
     }
 
     public bool RequestSettings(Action<IReadOnlyDictionary<string, double>> onSaved)
@@ -68,14 +67,27 @@ public sealed class CameraPreview : IDisposable
         return true;
     }
 
+    public void BeginStop()
+    {
+        Interlocked.Increment(ref _generation);
+    }
+
     public bool Stop()
     {
-        _stop = true;
         Interlocked.Increment(ref _generation);
         var thread = _thread;
-        _thread = null;
-        if (thread is null || thread.Join(TimeSpan.FromSeconds(2)))
+        if (thread is null)
         {
+            return true;
+        }
+
+        if (thread.Join(TimeSpan.FromSeconds(2)))
+        {
+            if (ReferenceEquals(_thread, thread))
+            {
+                _thread = null;
+            }
+
             return true;
         }
 
@@ -85,20 +97,67 @@ public sealed class CameraPreview : IDisposable
 
     public void Dispose() => Stop();
 
-    private void CaptureLoop(int index, int width, int height, double framesPerSecond, string fourCc, string? devicePath, IReadOnlyDictionary<string, double>? controls, int generation)
+    private bool IsCurrent(int generation) => generation == Volatile.Read(ref _generation);
+
+    private bool AcquireCaptureGate(int generation)
     {
+        if (_captureGate.Wait(0))
+        {
+            return IsCurrent(generation);
+        }
+
+        Log.Info($"{_label} waiting for previous capture to finish before reopening.");
+        var waitClock = Stopwatch.StartNew();
+        while (waitClock.Elapsed < TimeSpan.FromSeconds(15))
+        {
+            if (!IsCurrent(generation))
+            {
+                return false;
+            }
+
+            if (_captureGate.Wait(200))
+            {
+                if (!IsCurrent(generation))
+                {
+                    _captureGate.Release();
+                    return false;
+                }
+
+                return true;
+            }
+        }
+
+        Log.Error($"{_label} previous capture did not stop within 15 s; skipping reopen to avoid a driver conflict.");
+        ReportError(generation, "The camera stopped responding. Reconnect it or restart SwingStudio.");
+        return false;
+    }
+
+    private void CaptureLoop(int index, int width, int height, double framesPerSecond, string fourCc, string? devicePath, IReadOnlyDictionary<string, double>? controls, Action<Mat>? onCaptured, int generation)
+    {
+        if (!AcquireCaptureGate(generation))
+        {
+            return;
+        }
+
         try
         {
-            ReadFrames(index, width, height, framesPerSecond, fourCc, devicePath, controls, generation);
+            if (IsCurrent(generation))
+            {
+                ReadFrames(index, width, height, framesPerSecond, fourCc, devicePath, controls, onCaptured, generation);
+            }
         }
         catch (Exception ex)
         {
             Log.Error($"{_label} capture stopped with an error.", ex);
             ReportError(generation, ex.Message);
         }
+        finally
+        {
+            _captureGate.Release();
+        }
     }
 
-    private void ReadFrames(int index, int width, int height, double framesPerSecond, string fourCc, string? devicePath, IReadOnlyDictionary<string, double>? controls, int generation)
+    private void ReadFrames(int index, int width, int height, double framesPerSecond, string fourCc, string? devicePath, IReadOnlyDictionary<string, double>? controls, Action<Mat>? onCaptured, int generation)
     {
         using var capture = new VideoCapture(index, VideoCaptureAPIs.DSHOW);
         if (!capture.IsOpened())
@@ -132,19 +191,28 @@ public sealed class CameraPreview : IDisposable
         var startupClock = Stopwatch.StartNew();
         var slowSeconds = 0;
 
-        while (!_stop && generation == Volatile.Read(ref _generation))
+        while (IsCurrent(generation))
         {
             if (_showSettings)
             {
                 _showSettings = false;
-                ShowSettingsDialog(capture, generation);
-                WaitForSettingsDialog(capture, frame, generation);
+                ShowSettingsDialog(capture, onCaptured, generation);
+                WaitForSettingsDialog(capture, frame, onCaptured, generation);
+                if (!IsCurrent(generation))
+                {
+                    break;
+                }
+
                 var saved = CameraControlStore.Read(capture, devicePath);
                 var callback = _onSettingsSaved;
                 appliedAfterFrame = true;
+                clock.Restart();
+                fpsLogClock.Restart();
+                frames = 0;
+                slowSeconds = 0;
                 _dispatcher.BeginInvoke(() =>
                 {
-                    if (generation == Volatile.Read(ref _generation))
+                    if (IsCurrent(generation))
                     {
                         callback?.Invoke(saved);
                     }
@@ -156,7 +224,12 @@ public sealed class CameraPreview : IDisposable
                 continue;
             }
 
-            _onCaptured?.Invoke(frame);
+            if (!IsCurrent(generation))
+            {
+                break;
+            }
+
+            onCaptured?.Invoke(frame);
 
             if (!firstFrameLogged)
             {
@@ -181,7 +254,7 @@ public sealed class CameraPreview : IDisposable
                 frames = 0;
                 clock.Restart();
 
-                if (measuredFps < 5)
+                if (measuredFps < 3)
                 {
                     slowSeconds++;
                 }
@@ -194,15 +267,15 @@ public sealed class CameraPreview : IDisposable
                     }
                 }
 
-                // Allow 4 seconds of warmup after the first frame before flagging as stalled,
-                // and require at least 3 consecutive slow seconds under 5 fps.
-                if (firstFrameLogged && startupClock.ElapsedMilliseconds >= 4000 && slowSeconds >= 3 && !_reportedSlow && !_showSettings)
+                // Allow 8 seconds of warmup after the first frame before flagging as stalled,
+                // and require at least 5 consecutive slow seconds under 3 fps so brief USB/system dips self-recover.
+                if (firstFrameLogged && startupClock.ElapsedMilliseconds >= 8000 && slowSeconds >= 5 && !_reportedSlow && !_showSettings)
                 {
                     _reportedSlow = true;
                     Log.Warn($"{_label} is only delivering {measuredFps:0.0} fps.");
                     _dispatcher.BeginInvoke(() =>
                     {
-                        if (generation == Volatile.Read(ref _generation))
+                        if (IsCurrent(generation))
                         {
                             _onStalled();
                         }
@@ -229,7 +302,7 @@ public sealed class CameraPreview : IDisposable
             var fps = measuredFps;
             _dispatcher.BeginInvoke(() =>
             {
-                if (generation == Volatile.Read(ref _generation))
+                if (IsCurrent(generation))
                 {
                     _onFrame(bitmap, frameWidth, frameHeight, fps);
                 }
@@ -237,28 +310,28 @@ public sealed class CameraPreview : IDisposable
         }
     }
 
-    private void PublishFrame(VideoCapture? capture, Mat? frame, int generation)
+    private void PublishFrame(VideoCapture? capture, Mat? frame, Action<Mat>? onCaptured, int generation)
     {
-        if (capture is null || frame is null || _stop || generation != Volatile.Read(ref _generation))
+        if (capture is null || frame is null || !IsCurrent(generation))
         {
             return;
         }
 
         try
         {
-            if (!capture.Read(frame) || frame.Empty())
+            if (!capture.Read(frame) || frame.Empty() || !IsCurrent(generation))
             {
                 return;
             }
 
-            _onCaptured?.Invoke(frame);
+            onCaptured?.Invoke(frame);
             var bitmap = CopyFrame(frame);
             var width = frame.Width;
             var height = frame.Height;
             var fps = _measuredFps;
             _dispatcher.BeginInvoke(() =>
             {
-                if (generation == Volatile.Read(ref _generation))
+                if (IsCurrent(generation))
                 {
                     _onFrame(bitmap, width, height, fps);
                 }
@@ -289,17 +362,16 @@ public sealed class CameraPreview : IDisposable
     private static BitmapSource ToBitmap(Mat frame, PixelFormat format)
     {
         var stride = (int)frame.Step();
-        var bytes = new byte[stride * frame.Height];
-        Marshal.Copy(frame.Data, bytes, 0, bytes.Length);
-        var bitmap = BitmapSource.Create(frame.Width, frame.Height, 96, 96, format, null, bytes, stride);
+        var bitmap = BitmapSource.Create(frame.Width, frame.Height, 96, 96, format, null, frame.Data, stride * frame.Height, stride);
         bitmap.Freeze();
         return bitmap;
     }
 
-    private void ShowSettingsDialog(VideoCapture capture, int generation)
+    private void ShowSettingsDialog(VideoCapture capture, Action<Mat>? onCaptured, int generation)
     {
         _dialogCapture = capture;
         _dialogFrame = new Mat();
+        _dialogOnCaptured = onCaptured;
         _dialogGeneration = generation;
         _dialogTimer = OnDialogTimer;
         _dialogErrorLogged = false;
@@ -319,6 +391,7 @@ public sealed class CameraPreview : IDisposable
             _dialogFrame.Dispose();
             _dialogFrame = null;
             _dialogCapture = null;
+            _dialogOnCaptured = null;
             _dialogTimer = null;
         }
     }
@@ -327,7 +400,7 @@ public sealed class CameraPreview : IDisposable
     {
         try
         {
-            PublishFrame(_dialogCapture, _dialogFrame, _dialogGeneration);
+            PublishFrame(_dialogCapture, _dialogFrame, _dialogOnCaptured, _dialogGeneration);
         }
         catch (Exception ex)
         {
@@ -351,26 +424,26 @@ public sealed class CameraPreview : IDisposable
         return chars.All(c => c >= 32 && c < 127) ? new string(chars) : code.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    private void WaitForSettingsDialog(VideoCapture capture, Mat frame, int generation)
+    private void WaitForSettingsDialog(VideoCapture capture, Mat frame, Action<Mat>? onCaptured, int generation)
     {
         var started = Stopwatch.StartNew();
-        while (!_stop && started.Elapsed < TimeSpan.FromMilliseconds(600))
+        while (IsCurrent(generation) && started.Elapsed < TimeSpan.FromMilliseconds(600))
         {
             if (SettingsDialogOpen())
             {
-                while (!_stop && SettingsDialogOpen())
+                while (IsCurrent(generation) && SettingsDialogOpen())
                 {
-                    PublishFrame(capture, frame, generation);
+                    PublishFrame(capture, frame, onCaptured, generation);
                     Thread.Sleep(33);
                 }
 
-                return;
+                break;
             }
 
             Thread.Sleep(50);
         }
 
-        if (_stop)
+        if (!IsCurrent(generation))
         {
             CloseSettingsDialogs();
         }

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.IO;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using NAudio.Wave;
 using OpenCvSharp;
@@ -27,8 +28,61 @@ public static class TakeWriter
         Directory.CreateDirectory(session.FolderPath);
         var takeLengthMs = LastTime(cameraA, cameraB, audio, windowStartMs);
         WriteAudio(session, audio, windowStartMs, takeLengthMs, triggerMs, triggerThreshold);
-        session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs);
-        session.AchievedModeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs);
+
+        if (cameraA.Frames.Count > 0 && cameraB.Frames.Count > 0)
+        {
+            CaptureMode? modeB = null;
+            Exception? errorB = null;
+            var threadB = new Thread(() =>
+            {
+                try
+                {
+                    modeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs);
+                }
+                catch (Exception ex)
+                {
+                    errorB = ex;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "TakeWriterB",
+                Priority = ThreadPriority.BelowNormal
+            };
+            threadB.Start();
+
+            Exception? errorA = null;
+            try
+            {
+                session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs);
+            }
+            catch (Exception ex)
+            {
+                errorA = ex;
+            }
+            finally
+            {
+                threadB.Join();
+            }
+
+            if (errorA is not null)
+            {
+                ExceptionDispatchInfo.Capture(errorA).Throw();
+            }
+
+            if (errorB is not null)
+            {
+                ExceptionDispatchInfo.Capture(errorB).Throw();
+            }
+
+            session.AchievedModeB = modeB;
+        }
+        else
+        {
+            session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs);
+            session.AchievedModeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs);
+        }
+
         File.WriteAllText(Path.Combine(session.FolderPath, SwingSession.ManifestFileName), JsonSerializer.Serialize(session, JsonOptions));
     }
 
@@ -36,7 +90,11 @@ public static class TakeWriter
     {
         if (audio.Format is not WaveFormat format || audio.Packets.Count == 0)
         {
-            Log.Warn("The take has no audio; contact uses the trigger time.");
+            if (!string.IsNullOrEmpty(session.MicrophoneDeviceId))
+            {
+                Log.Warn("The take has no audio; contact uses the trigger time.");
+            }
+
             session.ContactMs = Math.Clamp(triggerMs, 0, Math.Max(0, takeLengthMs));
             return;
         }
@@ -70,12 +128,22 @@ public static class TakeWriter
         var fps = span > 1 ? (frames.Frames.Count - 1) * 1000d / span : 30;
         fps = Math.Clamp(fps, 1, 240);
         var path = Path.Combine(session.FolderPath, videoName);
+        using (var resizedBuffer = new Mat())
+        using (var grayBuffer = new Mat())
+        using (var bgrBuffer = new Mat())
         using (var writer = OpenWriter(path, fps, width, height))
         {
             foreach (var frame in frames.Frames)
             {
-                using var prepared = Prepare(frame.Frame, width, height);
-                writer.Write(prepared);
+                var source = frame.Frame;
+                if (source.Width != width || source.Height != height)
+                {
+                    Cv2.Resize(source, resizedBuffer, new Size(width, height));
+                    source = resizedBuffer;
+                }
+
+                FrameLook.ApplyBgr(source, grayBuffer, bgrBuffer);
+                writer.Write(bgrBuffer);
             }
         }
 
@@ -121,22 +189,6 @@ public static class TakeWriter
 
         Log.Error($"No video codec opened for {path} ({width}x{height}, {fps:0.##} fps).");
         throw new IOException("The camera video could not be opened for writing.");
-    }
-
-    private static Mat Prepare(Mat frame, int width, int height)
-    {
-        Mat source = frame;
-        Mat? resized = null;
-        if (frame.Width != width || frame.Height != height)
-        {
-            resized = new Mat();
-            Cv2.Resize(frame, resized, new Size(width, height));
-            source = resized;
-        }
-
-        var look = FrameLook.ApplyBgr(source);
-        resized?.Dispose();
-        return look;
     }
 
     private static double LastTime(FrameSlice cameraA, FrameSlice cameraB, AudioSlice audio, double windowStartMs)
