@@ -22,6 +22,7 @@ public partial class MainWindow
 
     private readonly TempoTonePlayer _tempoTones = new();
     private bool _tempoOpen;
+    private bool _tempoHearEnabled;
     private bool _suppressTempoPreset;
     private TempoStep _tempoStep = TempoStep.Impact;
     private double? _tempoStartMs;
@@ -59,6 +60,7 @@ public partial class MainWindow
 
         if (!_tempoOpen)
         {
+            _tempoHearEnabled = false;
             _tempoTones.StopLoop();
         }
         else
@@ -108,16 +110,38 @@ public partial class MainWindow
 
     private void TempoPreview_Click(object sender, RoutedEventArgs e)
     {
-        if (_tempoTones.IsLooping)
+        _tempoHearEnabled = !_tempoHearEnabled;
+        if (_tempoHearEnabled)
         {
-            _tempoTones.StopLoop();
+            if (!_playing)
+            {
+                _tempoTones.StartLoop(CurrentTempoPreset());
+            }
         }
         else
         {
-            _tempoTones.StartLoop(CurrentTempoPreset());
+            _tempoTones.StopLoop();
         }
 
         UpdateTempoControls();
+    }
+
+    private void SuspendTempoLoopForPlayback()
+    {
+        if (_tempoTones.IsLooping)
+        {
+            _tempoTones.StopLoop();
+            UpdateTempoControls();
+        }
+    }
+
+    private void ResumeTempoLoopIfEnabled()
+    {
+        if (_tempoHearEnabled && _tempoOpen && !_closing && !_suspended && !_playing && !_strikeActive && !_tempoTones.IsLooping)
+        {
+            _tempoTones.StartLoop(CurrentTempoPreset());
+            UpdateTempoControls();
+        }
     }
 
     private void TempoTones_Click(object sender, RoutedEventArgs e)
@@ -564,15 +588,15 @@ public partial class MainWindow
             : Brushes.Transparent;
         TempoButtonValue.Text = preset.Key;
 
-        var looping = _tempoTones.IsLooping;
-        TempoPreviewButton.Background = looping
+        var hearOn = _tempoHearEnabled;
+        TempoPreviewButton.Background = hearOn
             ? new SolidColorBrush(Color.FromRgb(61, 42, 20))
             : new SolidColorBrush(Color.FromRgb(35, 35, 35));
-        TempoPreviewButton.BorderBrush = looping
+        TempoPreviewButton.BorderBrush = hearOn
             ? (Brush)FindResource("ChromeOrange")
             : new SolidColorBrush(Color.FromRgb(72, 72, 72));
-        TempoPreviewLabel.Text = looping ? "Hear On" : "Hear";
-        TempoPreviewLabel.Foreground = looping ? (Brush)FindResource("ChromeOrange") : new SolidColorBrush(Color.FromRgb(230, 230, 230));
+        TempoPreviewLabel.Text = hearOn ? "Hear On" : "Hear";
+        TempoPreviewLabel.Foreground = hearOn ? (Brush)FindResource("ChromeOrange") : new SolidColorBrush(Color.FromRgb(230, 230, 230));
 
         TempoImpactStep.IsEnabled = hasTake;
         TempoTopStep.IsEnabled = hasTake;

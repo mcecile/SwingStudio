@@ -107,7 +107,7 @@ public partial class MainWindow : Window
         _settings = SettingsStore.Load();
         InitializeComponent();
         AppVersion.Text = ProductVersion();
-        Log.Info($"Settings: session folder {_settings.SessionFolder}, keep {NormalizedSwingsToKeep()} unsaved, capture {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, trigger {TriggerSources.Normalize(_settings.TriggerSource)}, threshold {_settings.TriggerThreshold}, window {_settings.SecondsBeforeImpact:0.0} s before / {_settings.SecondsAfterImpact:0.0} s after.");
+        Log.Info($"Settings: session folder {_settings.SessionFolder}, keep {NormalizedSwingsToKeep()} unsaved, capture {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, trigger {TriggerSources.Normalize(_settings.TriggerSource)}, threshold {_settings.TriggerThreshold}, window {_settings.SecondsBeforeImpact:0.0} s before / {_settings.SecondsAfterImpact:0.0} s after, impact offset {_settings.ContactOffsetMs} ms.");
         _previewA = new CameraPreview("Camera A", Dispatcher, ShowFrameA, message => ShowPreviewError(true, message), () => OnCameraStalled(true));
         _previewB = new CameraPreview("Camera B", Dispatcher, ShowFrameB, message => ShowPreviewError(false, message), () => OnCameraStalled(false));
         _bufferTimer.Tick += (_, _) => ShowBufferStatus();
@@ -557,7 +557,7 @@ public partial class MainWindow : Window
 
         if (_showingTake)
         {
-            EndPlayback();
+            EndPlayback(resumeTempoLoop: false);
         }
 
         if (nowMs <= 0)
@@ -752,7 +752,7 @@ public partial class MainWindow : Window
     {
         if (_showingTake)
         {
-            EndPlayback();
+            EndPlayback(resumeTempoLoop: false);
         }
 
         lock (_strikeGate)
@@ -1069,6 +1069,7 @@ public partial class MainWindow : Window
         var windowEnd = strikeEndMs;
         var triggerMs = strikeStartMs - windowStart;
         var triggerThreshold = _settings.TriggerThreshold;
+        var contactOffsetMs = Math.Clamp(_settings.ContactOffsetMs, -500, 500);
         var keep = NormalizedSwingsToKeep();
         var sessionRoot = _settings.SessionFolder;
         var framesA = _framesA.Slice(windowStart, windowEnd);
@@ -1104,6 +1105,7 @@ public partial class MainWindow : Window
             WindowStart = windowStart,
             TriggerMs = triggerMs,
             TriggerThreshold = triggerThreshold,
+            ContactOffsetMs = contactOffsetMs,
             Keep = keep,
             SessionRoot = sessionRoot
         });
@@ -1127,7 +1129,7 @@ public partial class MainWindow : Window
             try
             {
                 var timer = Stopwatch.StartNew();
-                TakeWriter.Write(pending.Session, pending.FramesA, pending.FramesB, pending.Audio, pending.WindowStart, pending.TriggerMs, pending.TriggerThreshold);
+                TakeWriter.Write(pending.Session, pending.FramesA, pending.FramesB, pending.Audio, pending.WindowStart, pending.TriggerMs, pending.TriggerThreshold, pending.ContactOffsetMs);
                 Log.Info($"Saved take {System.IO.Path.GetFileName(pending.Session.FolderPath)} in {timer.ElapsedMilliseconds} ms: contact {pending.Session.ContactMs:0.0} ms, trigger {pending.TriggerMs:0.0} ms.");
                 SwingCatalog.Trim(pending.SessionRoot, pending.Keep, pending.Session.FolderPath, _namingFolder);
                 Dispatcher.BeginInvoke(() => FinishWrite(pending, null));
@@ -1510,6 +1512,7 @@ public partial class MainWindow : Window
         _saving = false;
         StatusDetail.Text = ReplayStatus();
         _playbackStamp = _playbackClock.Elapsed.TotalMilliseconds;
+        SuspendTempoLoopForPlayback();
         ResetPlaybackTempoCues(fromStart);
         _playbackTimer.Start();
         ShowCurrentFrame();
@@ -1577,7 +1580,7 @@ public partial class MainWindow : Window
         }
     }
 
-    private void EndPlayback()
+    private void EndPlayback(bool resumeTempoLoop = true)
     {
         _playing = false;
         _showingTake = false;
@@ -1597,6 +1600,10 @@ public partial class MainWindow : Window
         }
 
         ShowPlaybackControls();
+        if (resumeTempoLoop)
+        {
+            ResumeTempoLoopIfEnabled();
+        }
     }
 
     private bool HasTake() => _takeLengthMs > 0 && (_playbackA is { Frames.Count: > 0 } || _playbackB is { Frames.Count: > 0 });
@@ -1889,7 +1896,7 @@ public partial class MainWindow : Window
         }
 
         SettingsStore.Save(_settings);
-        Log.Info($"Settings changed: session folder {_settings.SessionFolder}, keep {NormalizedSwingsToKeep()} unsaved, capture {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, trigger {TriggerSources.Normalize(_settings.TriggerSource)}, threshold {_settings.TriggerThreshold}, window {_settings.SecondsBeforeImpact:0.0} s before / {_settings.SecondsAfterImpact:0.0} s after.");
+        Log.Info($"Settings changed: session folder {_settings.SessionFolder}, keep {NormalizedSwingsToKeep()} unsaved, capture {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, trigger {TriggerSources.Normalize(_settings.TriggerSource)}, threshold {_settings.TriggerThreshold}, window {_settings.SecondsBeforeImpact:0.0} s before / {_settings.SecondsAfterImpact:0.0} s after, impact offset {_settings.ContactOffsetMs} ms.");
         ApplyTriggerSource();
         SwingCatalog.Trim(_settings.SessionFolder, NormalizedSwingsToKeep(), _loadedFolder);
         RefreshSwingList();
@@ -2233,6 +2240,8 @@ public partial class MainWindow : Window
         public required double TriggerMs { get; init; }
 
         public required int TriggerThreshold { get; init; }
+
+        public required int ContactOffsetMs { get; init; }
 
         public required int Keep { get; init; }
 

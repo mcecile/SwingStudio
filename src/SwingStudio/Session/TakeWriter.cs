@@ -23,11 +23,12 @@ public static class TakeWriter
         AudioSlice audio,
         double windowStartMs,
         double triggerMs,
-        double triggerThreshold)
+        double triggerThreshold,
+        double contactOffsetMs = 0)
     {
         Directory.CreateDirectory(session.FolderPath);
         var takeLengthMs = LastTime(cameraA, cameraB, audio, windowStartMs);
-        WriteAudio(session, audio, windowStartMs, takeLengthMs, triggerMs, triggerThreshold);
+        WriteAudio(session, audio, windowStartMs, takeLengthMs, triggerMs, contactOffsetMs, triggerThreshold);
 
         if (cameraA.Frames.Count > 0 && cameraB.Frames.Count > 0)
         {
@@ -86,7 +87,7 @@ public static class TakeWriter
         File.WriteAllText(Path.Combine(session.FolderPath, SwingSession.ManifestFileName), JsonSerializer.Serialize(session, JsonOptions));
     }
 
-    private static void WriteAudio(SwingSession session, AudioSlice audio, double windowStartMs, double takeLengthMs, double triggerMs, double triggerThreshold)
+    private static void WriteAudio(SwingSession session, AudioSlice audio, double windowStartMs, double takeLengthMs, double triggerMs, double contactOffsetMs, double triggerThreshold)
     {
         if (audio.Format is not WaveFormat format || audio.Packets.Count == 0)
         {
@@ -95,7 +96,7 @@ public static class TakeWriter
                 Log.Warn("The take has no audio; contact uses the trigger time.");
             }
 
-            session.ContactMs = Math.Clamp(triggerMs, 0, Math.Max(0, takeLengthMs));
+            session.ContactMs = Math.Clamp(triggerMs + contactOffsetMs, 0, Math.Max(0, takeLengthMs));
             return;
         }
 
@@ -103,7 +104,7 @@ public static class TakeWriter
         var audioStartMs = audio.Packets[0].TimeMs - windowStartMs;
         session.SampleRate = format.SampleRate;
         session.AudioStartMs = audioStartMs;
-        session.ContactMs = ContactTime.Resolve(mono, format.SampleRate, audioStartMs, takeLengthMs, triggerMs, 0, triggerThreshold);
+        session.ContactMs = ContactTime.Resolve(mono, format.SampleRate, audioStartMs, takeLengthMs, triggerMs, contactOffsetMs, triggerThreshold);
 
         var pcmFormat = new WaveFormat(format.SampleRate, 16, format.Channels);
         using var writer = new WaveFileWriter(Path.Combine(session.FolderPath, SwingSession.MicrophoneFileName), pcmFormat);
