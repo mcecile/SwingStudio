@@ -31,7 +31,6 @@ public partial class SettingsWindow : Window
         SelectTrigger(TriggerSources.Normalize(settings.TriggerSource));
         SecondsBefore.Text = settings.SecondsBeforeImpact.ToString("0.0", CultureInfo.InvariantCulture);
         SecondsAfter.Text = settings.SecondsAfterImpact.ToString("0.0", CultureInfo.InvariantCulture);
-        ContactOffset.Text = Math.Clamp(settings.ContactOffsetMs, -500, 500).ToString(CultureInfo.InvariantCulture);
         SessionFolder.Text = settings.SessionFolder;
         SwingsToKeep.Text = Math.Clamp(settings.SwingsToKeep <= 0 ? 10 : settings.SwingsToKeep, 1, 50).ToString(CultureInfo.InvariantCulture);
 
@@ -312,12 +311,6 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        if (!TryReadOffset(ContactOffset.Text, out var contactOffset))
-        {
-            ShowInvalid("Impact offset must be a whole number from -500 to 500 ms.");
-            return;
-        }
-
         if (!TryReadCount(SwingsToKeep.Text, out var swingsToKeep))
         {
             ShowInvalid("Swings to keep must be a whole number from 1 to 50.");
@@ -359,7 +352,6 @@ public partial class SettingsWindow : Window
         _settings.TriggerThreshold = (int)Math.Round(ThresholdSlider.Value);
         _settings.SecondsBeforeImpact = before;
         _settings.SecondsAfterImpact = after;
-        _settings.ContactOffsetMs = contactOffset;
         _settings.CaptureWidth = mode.Width;
         _settings.CaptureHeight = mode.Height;
         _settings.CaptureFramesPerSecond = mode.FramesPerSecond;
@@ -376,10 +368,6 @@ public partial class SettingsWindow : Window
     private void SecondsAfterUp_Click(object sender, RoutedEventArgs e) => StepSeconds(SecondsAfter, 0.1);
 
     private void SecondsAfterDown_Click(object sender, RoutedEventArgs e) => StepSeconds(SecondsAfter, -0.1);
-
-    private void ContactOffsetUp_Click(object sender, RoutedEventArgs e) => StepOffset(ContactOffset, 5);
-
-    private void ContactOffsetDown_Click(object sender, RoutedEventArgs e) => StepOffset(ContactOffset, -5);
 
     private void SwingsToKeepUp_Click(object sender, RoutedEventArgs e) => StepCount(SwingsToKeep, 1);
 
@@ -410,27 +398,6 @@ public partial class SettingsWindow : Window
         }
 
         box.Text = Math.Clamp(count + delta, 1, 50).ToString(CultureInfo.InvariantCulture);
-    }
-
-    private static void StepOffset(TextBox box, int delta)
-    {
-        var trimmed = box.Text.Trim();
-        var parsed = int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out var offset)
-            || int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.CurrentCulture, out offset);
-        if (!parsed)
-        {
-            offset = 0;
-        }
-
-        box.Text = Math.Clamp(offset + delta, -500, 500).ToString(CultureInfo.InvariantCulture);
-    }
-
-    private static bool TryReadOffset(string text, out int offset)
-    {
-        var trimmed = text.Trim();
-        var parsed = int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out offset)
-            || int.TryParse(trimmed, NumberStyles.Integer, CultureInfo.CurrentCulture, out offset);
-        return parsed && offset is >= -500 and <= 500;
     }
 
     private static bool TryReadCount(string text, out int count)

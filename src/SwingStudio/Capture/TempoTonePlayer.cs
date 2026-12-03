@@ -16,6 +16,7 @@ public enum TempoCue
 public sealed class TempoTonePlayer : IDisposable
 {
     private const int SampleRate = 44100;
+    private const double LiveReactionTimeMs = 200d;
     private static readonly WaveFormat Format = WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, 1);
 
     private readonly object _gate = new();
@@ -118,34 +119,39 @@ public sealed class TempoTonePlayer : IDisposable
 
     private float[] BuildLoopBuffer(TourTempoPreset preset)
     {
-        var backSamples = Math.Max(1, (int)Math.Round(preset.BackMs * SampleRate / 1000d));
-        var downSamples = Math.Max(1, (int)Math.Round(preset.DownMs * SampleRate / 1000d));
-        var subdivisions = Math.Max(1, (int)Math.Round(preset.TargetRatio));
-        var beatSamples = downSamples;
+        // Live Tour Tempo tracks include ~200 ms of auditory-motor reaction time between Tone 2 (Top)
+        // and Tone 3 (Impact): the golfer reacts ~200 ms after Tone 1 and Tone 2, then strikes ON Tone 3.
+        // The full loop is 2x the swing-cue span on a 12-beat hi-hat grid (matching Tour Tempo 24/8's ~2.5 s cycle).
+        var topMs = preset.BackMs;
+        var impactMs = preset.BackMs + preset.DownMs + LiveReactionTimeMs;
+        var cycleMs = impactMs * 2d;
 
-        // Match the ~2.5 s Tour Tempo cycle: swing beats + 4 reset hi-hat beats before looping.
-        const int resetBeats = 4;
-        var cycleSamples = backSamples + downSamples + beatSamples * resetBeats;
-        var buffer = new float[Math.Max(cycleSamples, backSamples + downSamples + _impactTone.Length)];
+        var topSamples = Math.Max(1, (int)Math.Round(topMs * SampleRate / 1000d));
+        var impactSamples = Math.Max(topSamples + 1, (int)Math.Round(impactMs * SampleRate / 1000d));
+        var cycleSamples = Math.Max(impactSamples + _impactTone.Length, (int)Math.Round(cycleMs * SampleRate / 1000d));
+        var buffer = new float[cycleSamples];
 
-        // Beat 0: Start (C)
+        // Beat 0: Start (C4), Beat 6 (exact half-cycle): Impact (F4), BackMs: Top (Eb4)
         MixInto(buffer, _startTone, 0);
+        MixInto(buffer, _topTone, topSamples);
+        MixInto(buffer, _impactTone, impactSamples);
 
-        // Evenly spaced hi-hat subdivisions between Start and Top (2 for 3:1, 1 for 2:1)
-        for (var beat = 1; beat < subdivisions; beat++)
+        // Steady 12-beat hi-hat pulse through the cycle, skipping Beat 0, Beat 6, and any beat near Top to avoid flams.
+        const int gridBeats = 12;
+        var flamGuardSamples = (int)Math.Round(0.085 * SampleRate);
+        for (var beat = 1; beat < gridBeats; beat++)
         {
-            var offset = (int)Math.Round(backSamples * (beat / (double)subdivisions));
-            MixInto(buffer, _hiHat, offset);
-        }
+            if (beat == gridBeats / 2)
+            {
+                continue;
+            }
 
-        // Top (Eb) and Impact (F)
-        MixInto(buffer, _topTone, backSamples);
-        MixInto(buffer, _impactTone, backSamples + downSamples);
+            var offset = (int)Math.Round(cycleSamples * (beat / (double)gridBeats));
+            if (Math.Abs(offset - topSamples) < flamGuardSamples)
+            {
+                continue;
+            }
 
-        // Subtle hi-hat pulse through the reset gap so the next takeaway lands cleanly on beat
-        for (var rest = 1; rest < resetBeats; rest++)
-        {
-            var offset = backSamples + downSamples + beatSamples * rest;
             MixInto(buffer, _hiHat, offset);
         }
 

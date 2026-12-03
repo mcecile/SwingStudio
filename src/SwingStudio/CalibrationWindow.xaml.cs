@@ -54,7 +54,7 @@ public partial class CalibrationWindow : Window
     {
         _host = host;
         _thresholdAtStart = settings.TriggerThreshold;
-        _offsetAtStart = settings.ContactOffsetMs;
+        _offsetAtStart = 0;
         var root = string.IsNullOrWhiteSpace(sessionFolder) ? AppPaths.SessionsRoot : sessionFolder;
         _folder = System.IO.Path.Combine(root, "Calibration", _started.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture));
         InitializeComponent();
