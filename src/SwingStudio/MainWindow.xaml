@@ -378,7 +378,7 @@
             <Grid Grid.Column="0">
                 <Border Background="#2A2A2A" BorderBrush="#3A3A3A" BorderThickness="1" CornerRadius="4">
                     <Grid>
-                        <Image x:Name="CameraAImage" Stretch="Uniform" />
+                        <Image x:Name="CameraAImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" />
                         <TextBlock x:Name="CameraAStats" Margin="12" VerticalAlignment="Bottom" Foreground="#C8C8C8" />
                         <StackPanel x:Name="CameraAPicker" VerticalAlignment="Center" HorizontalAlignment="Center">
                             <TextBlock Text="Camera A" Foreground="#9A9A9A" HorizontalAlignment="Center" FontSize="16" />
@@ -429,7 +429,7 @@
             <Grid Grid.Column="2">
                 <Border Background="#2A2A2A" BorderBrush="#3A3A3A" BorderThickness="1" CornerRadius="4">
                     <Grid>
-                        <Image x:Name="CameraBImage" Stretch="Uniform" />
+                        <Image x:Name="CameraBImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" />
                         <TextBlock x:Name="CameraBStats" Margin="12" VerticalAlignment="Bottom" Foreground="#C8C8C8" />
                         <StackPanel x:Name="CameraBPicker" VerticalAlignment="Center" HorizontalAlignment="Center">
                             <TextBlock Text="Camera B" Foreground="#9A9A9A" HorizontalAlignment="Center" FontSize="16" />

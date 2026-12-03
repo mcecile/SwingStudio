@@ -3,12 +3,16 @@ using OpenCvSharp;
 
 namespace SwingStudio.Capture;
 
-/// <summary>Grayscale plus a shadow lift for IR MJPG frames. Used on display and save, not on the grab.</summary>
+/// <summary>Grayscale shadow lift with a clean black floor and mild edge sharpening for IR MJPG frames.</summary>
 public static class FrameLook
 {
-    public const double Gamma = 0.72;
+    public const double Gamma = 0.74;
+    private const double BlackFloor = 8;
+    private const double WhiteCeiling = 248;
+    private const double SharpenAmount = 0.35;
+    private const double SharpenSigma = 1.0;
 
-    private static readonly Mat Lut = BuildLutMat(Gamma);
+    private static readonly Mat Lut = BuildLutMat(BlackFloor, WhiteCeiling, Gamma);
 
     public static Mat ApplyGray(Mat frame)
     {
@@ -19,14 +23,20 @@ public static class FrameLook
 
     public static void ApplyGray(Mat frame, Mat destination)
     {
+        using var lifted = new Mat();
         if (frame.Channels() == 1)
         {
-            Cv2.LUT(frame, Lut, destination);
-            return;
+            Cv2.LUT(frame, Lut, lifted);
+        }
+        else
+        {
+            using var gray = ToGray(frame);
+            Cv2.LUT(gray, Lut, lifted);
         }
 
-        using var gray = ToGray(frame);
-        Cv2.LUT(gray, Lut, destination);
+        using var blurred = new Mat();
+        Cv2.GaussianBlur(lifted, blurred, new Size(0, 0), SharpenSigma);
+        Cv2.AddWeighted(lifted, 1 + SharpenAmount, blurred, -SharpenAmount, 0, destination);
     }
 
     public static Mat ApplyBgr(Mat frame)
@@ -55,20 +65,22 @@ public static class FrameLook
         return gray;
     }
 
-    private static Mat BuildLutMat(double gamma)
+    private static Mat BuildLutMat(double blackFloor, double whiteCeiling, double gamma)
     {
-        var bytes = BuildLut(gamma);
+        var bytes = BuildLut(blackFloor, whiteCeiling, gamma);
         var mat = new Mat(1, 256, MatType.CV_8UC1);
         Marshal.Copy(bytes, 0, mat.Data, bytes.Length);
         return mat;
     }
 
-    private static byte[] BuildLut(double gamma)
+    private static byte[] BuildLut(double blackFloor, double whiteCeiling, double gamma)
     {
+        var span = Math.Max(1, whiteCeiling - blackFloor);
         var bytes = new byte[256];
         for (var i = 0; i < bytes.Length; i++)
         {
-            bytes[i] = (byte)Math.Clamp(Math.Round(255 * Math.Pow(i / 255d, gamma)), 0, 255);
+            var normalized = Math.Clamp((i - blackFloor) / span, 0d, 1d);
+            bytes[i] = (byte)Math.Clamp(Math.Round(255 * Math.Pow(normalized, gamma)), 0, 255);
         }
 
         return bytes;

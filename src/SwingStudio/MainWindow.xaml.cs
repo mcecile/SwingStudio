@@ -40,7 +40,7 @@ public partial class MainWindow : Window
     private readonly FrameRing _framesB = new();
     private readonly AudioRing _audio = new();
     private readonly DispatcherTimer _bufferTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
-    private readonly DispatcherTimer _playbackTimer = new() { Interval = TimeSpan.FromMilliseconds(33) };
+    private bool _playbackHooked;
     private readonly DispatcherTimer _resumeTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly DispatcherTimer _resumeDelayTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer _networkChangeTimer = new() { Interval = TimeSpan.FromSeconds(2) };
@@ -117,7 +117,6 @@ public partial class MainWindow : Window
         _networkChangeTimer.Tick += (_, _) => OnNetworkSettled();
         NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        _playbackTimer.Tick += (_, _) => AdvancePlayback();
         CameraADraw.SizeChanged += (_, _) => RedrawDrawings();
         CameraBDraw.SizeChanged += (_, _) => RedrawDrawings();
         UpdateDrawButtons();
@@ -142,7 +141,7 @@ public partial class MainWindow : Window
         Closing += (_, _) =>
         {
             _bufferTimer.Stop();
-            _playbackTimer.Stop();
+            StopPlaybackLoop();
             _resumeTimer.Stop();
             _resumeDelayTimer.Stop();
             _networkChangeTimer.Stop();
@@ -1284,7 +1283,7 @@ public partial class MainWindow : Window
     private void LoadSwing(string folder)
     {
         _playing = false;
-        _playbackTimer.Stop();
+        StopPlaybackLoop();
         _playbackClock.Stop();
         _opening = true;
         StatusDetail.Text = "Opening swing…";
@@ -1339,7 +1338,7 @@ public partial class MainWindow : Window
     {
         _playing = false;
         _showingTake = true;
-        _playbackTimer.Stop();
+        StopPlaybackLoop();
         _playbackClock.Stop();
         _replayCount = NormalizedReplayCount();
         _replayIndex = 0;
@@ -1412,7 +1411,7 @@ public partial class MainWindow : Window
             }
 
             _showingTake = true;
-            _playbackTimer.Stop();
+            StopPlaybackLoop();
             _playbackClock.Stop();
             StatusDetail.Text = PausedStatus;
         }
@@ -1470,7 +1469,7 @@ public partial class MainWindow : Window
 
         _playing = false;
         _showingTake = true;
-        _playbackTimer.Stop();
+        StopPlaybackLoop();
         _playbackClock.Stop();
         StatusDetail.Text = PausedStatus;
         _previousPlayheadMs = target;
@@ -1483,7 +1482,7 @@ public partial class MainWindow : Window
     {
         _playing = false;
         _showingTake = true;
-        _playbackTimer.Stop();
+        StopPlaybackLoop();
         _playbackClock.Stop();
         StatusDetail.Text = PausedStatus;
         ShowPlaybackControls();
@@ -1514,10 +1513,30 @@ public partial class MainWindow : Window
         _playbackStamp = _playbackClock.Elapsed.TotalMilliseconds;
         SuspendTempoLoopForPlayback();
         ResetPlaybackTempoCues(fromStart);
-        _playbackTimer.Start();
-        ShowCurrentFrame();
+        StartPlaybackLoop();
+        ShowCurrentFrame(forceRedraw: true);
         ShowPlaybackControls();
     }
+
+    private void StartPlaybackLoop()
+    {
+        if (!_playbackHooked)
+        {
+            _playbackHooked = true;
+            CompositionTarget.Rendering += OnPlaybackRendering;
+        }
+    }
+
+    private void StopPlaybackLoop()
+    {
+        if (_playbackHooked)
+        {
+            _playbackHooked = false;
+            CompositionTarget.Rendering -= OnPlaybackRendering;
+        }
+    }
+
+    private void OnPlaybackRendering(object? sender, EventArgs e) => AdvancePlayback();
 
     private void AdvancePlayback()
     {
@@ -1558,18 +1577,21 @@ public partial class MainWindow : Window
         ShowPlaybackControls();
     }
 
-    private void ShowCurrentFrame()
+    private void ShowCurrentFrame(bool forceRedraw = false)
     {
-        ShowPlaybackPane(_playbackA, CameraAImage, ref _shownA);
-        ShowPlaybackPane(_playbackB, CameraBImage, ref _shownB);
-        RedrawDrawings();
+        var changedA = ShowPlaybackPane(_playbackA, CameraAImage, ref _shownA);
+        var changedB = ShowPlaybackPane(_playbackB, CameraBImage, ref _shownB);
+        if (forceRedraw || changedA || changedB)
+        {
+            RedrawDrawings();
+        }
     }
 
-    private void ShowPlaybackPane(FrameSlice? slice, Image image, ref int shownIndex)
+    private bool ShowPlaybackPane(FrameSlice? slice, Image image, ref int shownIndex)
     {
         if (slice is null || slice.Frames.Count == 0)
         {
-            return;
+            return false;
         }
 
         var index = FrameAt(slice, _playheadMs, _playbackWindowStart);
@@ -1577,7 +1599,10 @@ public partial class MainWindow : Window
         {
             shownIndex = index;
             image.Source = CameraPreview.CopyFrame(slice.Frames[index].Frame, _enhancePlayback);
+            return true;
         }
+
+        return false;
     }
 
     private void EndPlayback(bool resumeTempoLoop = true)
@@ -1585,7 +1610,7 @@ public partial class MainWindow : Window
         _playing = false;
         _showingTake = false;
         _scrubbing = false;
-        _playbackTimer.Stop();
+        StopPlaybackLoop();
         _playbackClock.Stop();
         _playheadMs = 0;
         _previousPlayheadMs = 0;

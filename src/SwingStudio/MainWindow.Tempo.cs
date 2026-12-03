@@ -338,7 +338,7 @@ public partial class MainWindow
         _playing = false;
         _showingTake = true;
         _scrubbing = false;
-        _playbackTimer.Stop();
+        StopPlaybackLoop();
         _playbackClock.Stop();
         _previousPlayheadMs = clamped;
         _playheadMs = clamped;
