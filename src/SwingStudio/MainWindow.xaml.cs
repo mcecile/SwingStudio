@@ -394,10 +394,39 @@ public partial class MainWindow : Window
         }
 
         RefreshSwingList();
+        var swingName = dialog.SwingName;
+        var sessionRoot = _settings.SessionFolder;
+        var latestSession = SwingCatalog.ReadSession(folder) ?? session;
         if (SwingCatalog.SameFolder(folder, _loadedFolder))
         {
-            StatusDetail.Text = dialog.SwingName;
+            StatusDetail.Text = "Exporting side-by-side MP4…";
         }
+
+        Task.Run(() =>
+        {
+            try
+            {
+                var exportedPath = SideBySideExporter.Export(folder, sessionRoot, latestSession, swingName);
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_closing && SwingCatalog.SameFolder(folder, _loadedFolder))
+                    {
+                        StatusDetail.Text = $"Saved {System.IO.Path.GetFileName(exportedPath)}";
+                    }
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Exporting side-by-side MP4 for {folder} failed.", ex);
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (!_closing && SwingCatalog.SameFolder(folder, _loadedFolder))
+                    {
+                        StatusDetail.Text = $"Saved swing (export failed: {ex.Message})";
+                    }
+                });
+            }
+        });
     }
 
     private void PlaybackSpeed_Click(object sender, RoutedEventArgs e)
