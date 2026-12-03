@@ -46,6 +46,25 @@ public static class CameraEnumerator
             Marshal.ReleaseComObject(devEnum);
         }
 
+        var nameCounts = cameras
+            .GroupBy(camera => camera.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);
+
+        if (nameCounts.Values.Any(count => count > 1))
+        {
+            var seen = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (var i = 0; i < cameras.Count; i++)
+            {
+                var camera = cameras[i];
+                if (nameCounts[camera.Name] > 1)
+                {
+                    var number = seen.GetValueOrDefault(camera.Name) + 1;
+                    seen[camera.Name] = number;
+                    cameras[i] = camera with { DisplayName = $"{camera.Name} (#{number})" };
+                }
+            }
+        }
+
         return cameras;
     }
 

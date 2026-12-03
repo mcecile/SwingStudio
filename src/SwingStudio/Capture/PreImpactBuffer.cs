@@ -12,22 +12,25 @@ public sealed class MonitorClock
 
 public sealed class FrameRing : IDisposable
 {
+    private const int MaxPooledFrames = 8;
     private readonly object _gate = new();
     private readonly Queue<TimedFrame> _frames = new();
+    private readonly Stack<Mat> _pool = new();
     private bool _disposed;
 
     public void Add(double timeMs, Mat source, double windowSeconds)
     {
-        var copy = ToBufferedGray(source);
+        var buffer = RentBuffer();
+        ToBufferedGray(source, buffer);
         lock (_gate)
         {
             if (_disposed)
             {
-                copy.Dispose();
+                buffer.Dispose();
                 return;
             }
 
-            _frames.Enqueue(new TimedFrame(timeMs, copy));
+            _frames.Enqueue(new TimedFrame(timeMs, new SharedMat(buffer, RecycleBuffer)));
             DiscardOlderThan(timeMs - windowSeconds * 1000);
         }
     }
@@ -89,7 +92,33 @@ public sealed class FrameRing : IDisposable
         {
             _disposed = true;
             DiscardOlderThan(double.MaxValue);
+            while (_pool.Count > 0)
+            {
+                _pool.Pop().Dispose();
+            }
         }
+    }
+
+    private Mat RentBuffer()
+    {
+        lock (_gate)
+        {
+            return _pool.Count > 0 ? _pool.Pop() : new Mat();
+        }
+    }
+
+    private void RecycleBuffer(Mat frame)
+    {
+        lock (_gate)
+        {
+            if (!_disposed && _pool.Count < MaxPooledFrames)
+            {
+                _pool.Push(frame);
+                return;
+            }
+        }
+
+        frame.Dispose();
     }
 
     private void DiscardOlderThan(double cutoffMs)
@@ -100,19 +129,18 @@ public sealed class FrameRing : IDisposable
         }
     }
 
-    private static Mat ToBufferedGray(Mat source)
+    private static void ToBufferedGray(Mat source, Mat destination)
     {
         if (source.Channels() == 1)
         {
-            return source.Clone();
+            source.CopyTo(destination);
+            return;
         }
 
-        var gray = new Mat();
-        Cv2.CvtColor(source, gray, source.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
-        return gray;
+        Cv2.CvtColor(source, destination, source.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
     }
 
-    internal sealed class SharedMat(Mat frame)
+    internal sealed class SharedMat(Mat frame, Action<Mat>? recycle = null)
     {
         private int _refCount = 1;
 
@@ -128,7 +156,14 @@ public sealed class FrameRing : IDisposable
         {
             if (Interlocked.Decrement(ref _refCount) == 0)
             {
-                Frame.Dispose();
+                if (recycle is not null)
+                {
+                    recycle(Frame);
+                }
+                else
+                {
+                    Frame.Dispose();
+                }
             }
         }
     }

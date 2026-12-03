@@ -382,7 +382,7 @@
                         <TextBlock x:Name="CameraAStats" Margin="12" VerticalAlignment="Bottom" Foreground="#C8C8C8" />
                         <StackPanel x:Name="CameraAPicker" VerticalAlignment="Center" HorizontalAlignment="Center">
                             <TextBlock Text="Camera A" Foreground="#9A9A9A" HorizontalAlignment="Center" FontSize="16" />
-                            <ComboBox x:Name="CameraAList" Width="280" Margin="0,12,0,0" DisplayMemberPath="Name"
+                            <ComboBox x:Name="CameraAList" Width="280" Margin="0,12,0,0" DisplayMemberPath="Label"
                                       SelectionChanged="CameraAList_SelectionChanged" PreviewMouseLeftButtonDown="CameraList_PreviewMouseLeftButtonDown" />
                             <TextBlock x:Name="CameraAMessage" Width="280" Margin="0,8,0,0" TextWrapping="Wrap" TextAlignment="Center" Foreground="#C8C8C8" />
                         </StackPanel>
@@ -433,7 +433,7 @@
                         <TextBlock x:Name="CameraBStats" Margin="12" VerticalAlignment="Bottom" Foreground="#C8C8C8" />
                         <StackPanel x:Name="CameraBPicker" VerticalAlignment="Center" HorizontalAlignment="Center">
                             <TextBlock Text="Camera B" Foreground="#9A9A9A" HorizontalAlignment="Center" FontSize="16" />
-                            <ComboBox x:Name="CameraBList" Width="280" Margin="0,12,0,0" DisplayMemberPath="Name"
+                            <ComboBox x:Name="CameraBList" Width="280" Margin="0,12,0,0" DisplayMemberPath="Label"
                                       SelectionChanged="CameraBList_SelectionChanged" PreviewMouseLeftButtonDown="CameraList_PreviewMouseLeftButtonDown" />
                             <TextBlock x:Name="CameraBMessage" Width="280" Margin="0,8,0,0" TextWrapping="Wrap" TextAlignment="Center" Foreground="#C8C8C8" />
                         </StackPanel>

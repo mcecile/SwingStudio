@@ -109,6 +109,27 @@
             </StackPanel>
         </Grid>
 
+        <Grid Margin="0,0,0,16">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <StackPanel>
+                <TextBlock Text="Camera A (left)" Foreground="#C8C8C8" Margin="0,0,0,6" />
+                <ComboBox x:Name="CameraAList" DisplayMemberPath="Label" SelectionChanged="CameraAList_SelectionChanged"
+                          AutomationProperties.Name="Camera A" />
+            </StackPanel>
+            <Button Grid.Column="1" x:Name="SwapCamerasButton" Content="&#x21C4;" FontSize="15" Padding="10,0"
+                    Margin="10,0,10,0" VerticalAlignment="Bottom" Click="SwapCameras_Click"
+                    ToolTip="Swap Camera A and Camera B" AutomationProperties.Name="Swap cameras" />
+            <StackPanel Grid.Column="2">
+                <TextBlock Text="Camera B (right)" Foreground="#C8C8C8" Margin="0,0,0,6" />
+                <ComboBox x:Name="CameraBList" DisplayMemberPath="Label" SelectionChanged="CameraBList_SelectionChanged"
+                          AutomationProperties.Name="Camera B" />
+            </StackPanel>
+        </Grid>
+
         <TextBlock Text="Capture mode" Foreground="#C8C8C8" Margin="0,0,0,6" />
         <ComboBox x:Name="CaptureModeList" Margin="0,0,0,6" DisplayMemberPath="Label" AutomationProperties.Name="Capture mode" />
         <TextBlock x:Name="CaptureModeHint" Foreground="#7A7A7A" TextWrapping="Wrap" Margin="0,0,0,16" />

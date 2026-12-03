@@ -180,6 +180,10 @@ public sealed class CameraPreview : IDisposable
         }
 
         using var frame = new Mat();
+        using var previewGray = new Mat();
+        using var previewLook = new Mat();
+        using var previewDone = new ManualResetEventSlim(true);
+        var previewBusy = 0;
         var appliedAfterFrame = false;
         var clock = Stopwatch.StartNew();
         var paintClock = Stopwatch.StartNew();
@@ -190,123 +194,165 @@ public sealed class CameraPreview : IDisposable
         var fpsLogClock = Stopwatch.StartNew();
         var startupClock = Stopwatch.StartNew();
         var slowSeconds = 0;
-
-        while (IsCurrent(generation))
+        var timerRaised = TimeBeginPeriod(1) == 0;
+        try
         {
-            if (_showSettings)
+            while (IsCurrent(generation))
             {
-                _showSettings = false;
-                ShowSettingsDialog(capture, onCaptured, generation);
-                WaitForSettingsDialog(capture, frame, onCaptured, generation);
+                if (_showSettings)
+                {
+                    _showSettings = false;
+                    ShowSettingsDialog(capture, onCaptured, generation);
+                    WaitForSettingsDialog(capture, frame, onCaptured, generation);
+                    if (!IsCurrent(generation))
+                    {
+                        break;
+                    }
+
+                    var saved = CameraControlStore.Read(capture, devicePath);
+                    var callback = _onSettingsSaved;
+                    appliedAfterFrame = true;
+                    clock.Restart();
+                    fpsLogClock.Restart();
+                    frames = 0;
+                    slowSeconds = 0;
+                    _dispatcher.BeginInvoke(() =>
+                    {
+                        if (IsCurrent(generation))
+                        {
+                            callback?.Invoke(saved);
+                        }
+                    });
+                }
+
+                if (!capture.Read(frame) || frame.Empty())
+                {
+                    continue;
+                }
+
                 if (!IsCurrent(generation))
                 {
                     break;
                 }
 
-                var saved = CameraControlStore.Read(capture, devicePath);
-                var callback = _onSettingsSaved;
-                appliedAfterFrame = true;
-                clock.Restart();
-                fpsLogClock.Restart();
-                frames = 0;
-                slowSeconds = 0;
-                _dispatcher.BeginInvoke(() =>
+                onCaptured?.Invoke(frame);
+
+                if (!firstFrameLogged)
                 {
-                    if (IsCurrent(generation))
+                    firstFrameLogged = true;
+                    Log.Info($"{_label} first frame {frame.Width}x{frame.Height}, {frame.Channels()} channel(s); driver reports {capture.Get(VideoCaptureProperties.Fps):0.##} fps, FourCC {FourCcText(capture.Get(VideoCaptureProperties.FourCC))}.");
+                    clock.Restart();
+                    startupClock.Restart();
+                    frames = 0;
+                }
+
+                if (!appliedAfterFrame && controls is not null)
+                {
+                    CameraControlStore.Apply(capture, devicePath, controls);
+                    appliedAfterFrame = true;
+                }
+
+                frames++;
+                if (clock.ElapsedMilliseconds >= 1000)
+                {
+                    measuredFps = frames * 1000d / clock.ElapsedMilliseconds;
+                    _measuredFps = measuredFps;
+                    frames = 0;
+                    clock.Restart();
+
+                    if (measuredFps < 3)
                     {
-                        callback?.Invoke(saved);
+                        slowSeconds++;
                     }
-                });
-            }
+                    else
+                    {
+                        slowSeconds = 0;
+                        if (measuredFps >= 10)
+                        {
+                            _reportedSlow = false;
+                        }
+                    }
 
-            if (!capture.Read(frame) || frame.Empty())
-            {
-                continue;
-            }
+                    // Allow 8 seconds of warmup after the first frame before flagging as stalled,
+                    // and require at least 5 consecutive slow seconds under 3 fps so brief USB/system dips self-recover.
+                    if (firstFrameLogged && startupClock.ElapsedMilliseconds >= 8000 && slowSeconds >= 5 && !_reportedSlow && !_showSettings)
+                    {
+                        _reportedSlow = true;
+                        Log.Warn($"{_label} is only delivering {measuredFps:0.0} fps.");
+                        _dispatcher.BeginInvoke(() =>
+                        {
+                            if (IsCurrent(generation))
+                            {
+                                _onStalled();
+                            }
+                        });
+                    }
 
-            if (!IsCurrent(generation))
-            {
-                break;
-            }
+                    if (loggedFps <= 0 || (Math.Abs(measuredFps - loggedFps) > loggedFps * 0.25 && fpsLogClock.Elapsed > TimeSpan.FromSeconds(10)))
+                    {
+                        Log.Info($"{_label} measured {measuredFps:0.0} fps (requested {framesPerSecond:0.##}).");
+                        loggedFps = measuredFps;
+                        fpsLogClock.Restart();
+                    }
+                }
 
-            onCaptured?.Invoke(frame);
-
-            if (!firstFrameLogged)
-            {
-                firstFrameLogged = true;
-                Log.Info($"{_label} first frame {frame.Width}x{frame.Height}, {frame.Channels()} channel(s); driver reports {capture.Get(VideoCaptureProperties.Fps):0.##} fps, FourCC {FourCcText(capture.Get(VideoCaptureProperties.FourCC))}.");
-                clock.Restart();
-                startupClock.Restart();
-                frames = 0;
-            }
-
-            if (!appliedAfterFrame && controls is not null)
-            {
-                CameraControlStore.Apply(capture, devicePath, controls);
-                appliedAfterFrame = true;
-            }
-
-            frames++;
-            if (clock.ElapsedMilliseconds >= 1000)
-            {
-                measuredFps = frames * 1000d / clock.ElapsedMilliseconds;
-                _measuredFps = measuredFps;
-                frames = 0;
-                clock.Restart();
-
-                if (measuredFps < 3)
+                if (paintClock.ElapsedMilliseconds < 33 || Interlocked.CompareExchange(ref previewBusy, 1, 0) != 0)
                 {
-                    slowSeconds++;
+                    continue;
+                }
+
+                paintClock.Restart();
+                if (frame.Channels() == 1)
+                {
+                    frame.CopyTo(previewGray);
                 }
                 else
                 {
-                    slowSeconds = 0;
-                    if (measuredFps >= 10)
-                    {
-                        _reportedSlow = false;
-                    }
+                    Cv2.CvtColor(frame, previewGray, frame.Channels() == 4 ? ColorConversionCodes.BGRA2GRAY : ColorConversionCodes.BGR2GRAY);
                 }
 
-                // Allow 8 seconds of warmup after the first frame before flagging as stalled,
-                // and require at least 5 consecutive slow seconds under 3 fps so brief USB/system dips self-recover.
-                if (firstFrameLogged && startupClock.ElapsedMilliseconds >= 8000 && slowSeconds >= 5 && !_reportedSlow && !_showSettings)
+                var frameWidth = frame.Width;
+                var frameHeight = frame.Height;
+                var fps = measuredFps;
+                previewDone.Reset();
+                ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    _reportedSlow = true;
-                    Log.Warn($"{_label} is only delivering {measuredFps:0.0} fps.");
-                    _dispatcher.BeginInvoke(() =>
+                    try
                     {
-                        if (IsCurrent(generation))
+                        if (!IsCurrent(generation))
                         {
-                            _onStalled();
+                            return;
                         }
-                    });
-                }
 
-                if (loggedFps <= 0 || (Math.Abs(measuredFps - loggedFps) > loggedFps * 0.25 && fpsLogClock.Elapsed > TimeSpan.FromSeconds(10)))
-                {
-                    Log.Info($"{_label} measured {measuredFps:0.0} fps (requested {framesPerSecond:0.##}).");
-                    loggedFps = measuredFps;
-                    fpsLogClock.Restart();
-                }
+                        FrameLook.ApplyGray(previewGray, previewLook);
+                        var bitmap = ToBitmap(previewLook, PixelFormats.Gray8);
+                        _dispatcher.BeginInvoke(() =>
+                        {
+                            if (IsCurrent(generation))
+                            {
+                                _onFrame(bitmap, frameWidth, frameHeight, fps);
+                            }
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warn($"{_label} preview frame update failed.", ex);
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref previewBusy, 0);
+                        previewDone.Set();
+                    }
+                });
             }
-
-            if (paintClock.ElapsedMilliseconds < 33)
+        }
+        finally
+        {
+            previewDone.Wait();
+            if (timerRaised)
             {
-                continue;
+                TimeEndPeriod(1);
             }
-
-            paintClock.Restart();
-            var bitmap = CopyFrame(frame);
-            var frameWidth = frame.Width;
-            var frameHeight = frame.Height;
-            var fps = measuredFps;
-            _dispatcher.BeginInvoke(() =>
-            {
-                if (IsCurrent(generation))
-                {
-                    _onFrame(bitmap, frameWidth, frameHeight, fps);
-                }
-            });
         }
     }
 
@@ -518,6 +564,12 @@ public sealed class CameraPreview : IDisposable
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("winmm.dll", EntryPoint = "timeBeginPeriod")]
+    private static extern uint TimeBeginPeriod(uint period);
+
+    [DllImport("winmm.dll", EntryPoint = "timeEndPeriod")]
+    private static extern uint TimeEndPeriod(uint period);
 
     private void ReportError(int generation, string message)
     {

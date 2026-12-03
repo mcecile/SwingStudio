@@ -1879,6 +1879,8 @@ public partial class MainWindow : Window
 
     private void Settings_Click(object sender, RoutedEventArgs e)
     {
+        var oldPathA = _settings.CameraADevicePath;
+        var oldPathB = _settings.CameraBDevicePath;
         var width = _settings.CaptureWidth;
         var height = _settings.CaptureHeight;
         var framesPerSecond = _settings.CaptureFramesPerSecond;
@@ -1900,13 +1902,37 @@ public partial class MainWindow : Window
         ApplyTriggerSource();
         SwingCatalog.Trim(_settings.SessionFolder, NormalizedSwingsToKeep(), _loadedFolder);
         RefreshSwingList();
-        if (width != _settings.CaptureWidth
+
+        var cameraAChanged = !string.Equals(oldPathA, _settings.CameraADevicePath, StringComparison.OrdinalIgnoreCase);
+        var cameraBChanged = !string.Equals(oldPathB, _settings.CameraBDevicePath, StringComparison.OrdinalIgnoreCase);
+        var modeChanged = width != _settings.CaptureWidth
             || height != _settings.CaptureHeight
             || Math.Abs(framesPerSecond - _settings.CaptureFramesPerSecond) > 0.1
-            || !string.Equals(fourCc, _settings.CaptureFourCc, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(fourCc, _settings.CaptureFourCc, StringComparison.OrdinalIgnoreCase);
+
+        if (cameraAChanged || cameraBChanged || modeChanged)
         {
-            ApplyPane(true);
-            ApplyPane(false);
+            // Stop affected cameras first so swapping A <-> B releases DirectShow handles before reopening.
+            if (cameraAChanged || modeChanged)
+            {
+                _previewA.Stop();
+            }
+
+            if (cameraBChanged || modeChanged)
+            {
+                _previewB.Stop();
+            }
+
+            RefreshCameras();
+            if (cameraAChanged || modeChanged)
+            {
+                ApplyPane(true);
+            }
+
+            if (cameraBChanged || modeChanged)
+            {
+                ApplyPane(false);
+            }
         }
     }
 
@@ -1943,10 +1969,10 @@ public partial class MainWindow : Window
 
         var otherPath = isA ? _settings.CameraBDevicePath : _settings.CameraADevicePath;
         var ownPath = isA ? _settings.CameraADevicePath : _settings.CameraBDevicePath;
-        if (camera.DevicePath == otherPath)
+        if (!string.IsNullOrEmpty(otherPath) && string.Equals(camera.DevicePath, otherPath, StringComparison.OrdinalIgnoreCase))
         {
             message.Text = "That camera is already used in the other pane.";
-            Select(list, _cameras.FirstOrDefault(item => item.DevicePath == ownPath));
+            Select(list, _cameras.FirstOrDefault(item => string.Equals(item.DevicePath, ownPath, StringComparison.OrdinalIgnoreCase)));
             return;
         }
 
@@ -1970,12 +1996,42 @@ public partial class MainWindow : Window
         _cameras = CameraEnumerator.List();
         AdoptMovedCamera(true);
         AdoptMovedCamera(false);
+        DeduplicateCameraAssignments();
         _suppressSelection = true;
         CameraAList.ItemsSource = _cameras;
         CameraBList.ItemsSource = _cameras;
-        CameraAList.SelectedItem = _cameras.FirstOrDefault(camera => camera.DevicePath == _settings.CameraADevicePath);
-        CameraBList.SelectedItem = _cameras.FirstOrDefault(camera => camera.DevicePath == _settings.CameraBDevicePath);
+        CameraAList.SelectedItem = _cameras.FirstOrDefault(camera => string.Equals(camera.DevicePath, _settings.CameraADevicePath, StringComparison.OrdinalIgnoreCase));
+        CameraBList.SelectedItem = _cameras.FirstOrDefault(camera => string.Equals(camera.DevicePath, _settings.CameraBDevicePath, StringComparison.OrdinalIgnoreCase));
         _suppressSelection = false;
+    }
+
+    private void DeduplicateCameraAssignments()
+    {
+        if (string.IsNullOrEmpty(_settings.CameraADevicePath)
+            || !string.Equals(_settings.CameraADevicePath, _settings.CameraBDevicePath, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        var spare = _cameras.FirstOrDefault(camera =>
+            !string.Equals(camera.DevicePath, _settings.CameraADevicePath, StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrEmpty(_settings.CameraBFriendlyName)
+            && string.Equals(camera.Name, _settings.CameraBFriendlyName, StringComparison.OrdinalIgnoreCase));
+
+        if (spare is not null)
+        {
+            _settings.CameraBDevicePath = spare.DevicePath;
+            _settings.CameraBFriendlyName = spare.Name;
+            Log.Warn($"Camera A and Camera B pointed to the same device; reassigned Camera B to {spare.Label} ({spare.DevicePath}).");
+        }
+        else
+        {
+            _settings.CameraBDevicePath = null;
+            _settings.CameraBFriendlyName = null;
+            Log.Warn("Camera A and Camera B pointed to the same device; cleared Camera B so it can be reassigned.");
+        }
+
+        SettingsStore.Save(_settings);
     }
 
     private void AdoptMovedCamera(bool isA)
@@ -2058,9 +2114,18 @@ public partial class MainWindow : Window
         }
 
         AdoptMovedCamera(isA);
-        path = (isA ? _settings.CameraADevicePath : _settings.CameraBDevicePath) ?? path;
+        DeduplicateCameraAssignments();
+        path = (isA ? _settings.CameraADevicePath : _settings.CameraBDevicePath);
+        if (string.IsNullOrEmpty(path))
+        {
+            LeaveDrawMode(isA);
+            picker.Visibility = Visibility.Visible;
+            message.Text = _cameras.Count == 0 ? "No cameras found." : "";
+            return;
+        }
+
         var label = isA ? "Camera A" : "Camera B";
-        var camera = _cameras.FirstOrDefault(item => item.DevicePath == path);
+        var camera = _cameras.FirstOrDefault(item => string.Equals(item.DevicePath, path, StringComparison.OrdinalIgnoreCase));
         if (camera is null)
         {
             Log.Warn($"{label} saved camera was not found ({(isA ? _settings.CameraAFriendlyName : _settings.CameraBFriendlyName)}, {path}). {_cameras.Count} camera(s) connected: {string.Join(", ", _cameras.Select(item => item.Name))}.");

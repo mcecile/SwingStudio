@@ -12,13 +12,20 @@ namespace SwingStudio;
 
 public partial class SettingsWindow : Window
 {
+    private sealed record CameraChoice(string? DevicePath, string? FriendlyName, string Label);
+
     private readonly AppSettings _settings;
     private readonly CalibrationHost? _calibration;
+    private readonly IReadOnlyList<CameraDevice> _cameras;
+    private bool _suppressCameraSelection;
+    private string? _previousCameraAPath;
+    private string? _previousCameraBPath;
 
     public SettingsWindow(AppSettings settings, CalibrationHost? calibration = null)
     {
         _settings = settings;
         _calibration = calibration;
+        _cameras = CameraEnumerator.List();
         InitializeComponent();
         ThresholdSlider.Value = Math.Clamp(settings.TriggerThreshold, 0, 100);
         SelectTrigger(TriggerSources.Normalize(settings.TriggerSource));
@@ -28,21 +35,149 @@ public partial class SettingsWindow : Window
         SessionFolder.Text = settings.SessionFolder;
         SwingsToKeep.Text = Math.Clamp(settings.SwingsToKeep <= 0 ? 10 : settings.SwingsToKeep, 1, 50).ToString(CultureInfo.InvariantCulture);
 
-        var offered = CameraModeLister.Recall(settings.CameraADevicePath).ToList();
+        PopulateCameras(settings.CameraADevicePath, settings.CameraAFriendlyName, settings.CameraBDevicePath, settings.CameraBFriendlyName);
+        PopulateCaptureModes(settings.CameraADevicePath, settings.CameraAFriendlyName,
+            settings.CaptureWidth, settings.CaptureHeight, settings.CaptureFramesPerSecond, settings.CaptureFourCc);
+    }
+
+    private void PopulateCameras(string? pathA, string? nameA, string? pathB, string? nameB)
+    {
+        var choices = new List<CameraChoice> { new(null, null, "(None)") };
+        foreach (var camera in _cameras)
+        {
+            choices.Add(new CameraChoice(camera.DevicePath, camera.Name, camera.Label));
+        }
+
+        AddDisconnectedChoiceIfNeeded(choices, pathA, nameA);
+        AddDisconnectedChoiceIfNeeded(choices, pathB, nameB);
+
+        _suppressCameraSelection = true;
+        CameraAList.ItemsSource = choices;
+        CameraBList.ItemsSource = choices.ToList();
+        SelectCamera(CameraAList, pathA);
+        var effectiveB = !string.IsNullOrEmpty(pathA) && string.Equals(pathA, pathB, StringComparison.OrdinalIgnoreCase)
+            ? null
+            : pathB;
+        SelectCamera(CameraBList, effectiveB);
+        _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
+        _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
+        _suppressCameraSelection = false;
+    }
+
+    private static void AddDisconnectedChoiceIfNeeded(List<CameraChoice> choices, string? path, string? friendlyName)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return;
+        }
+
+        if (choices.Any(choice => string.Equals(choice.DevicePath, path, StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+
+        var display = string.IsNullOrWhiteSpace(friendlyName) ? "Saved camera" : friendlyName;
+        choices.Add(new CameraChoice(path, friendlyName, $"{display} (disconnected)"));
+    }
+
+    private static void SelectCamera(ComboBox list, string? devicePath)
+    {
+        if (list.ItemsSource is not IEnumerable<CameraChoice> choices)
+        {
+            return;
+        }
+
+        var match = string.IsNullOrEmpty(devicePath)
+            ? choices.FirstOrDefault(choice => choice.DevicePath is null)
+            : choices.FirstOrDefault(choice => string.Equals(choice.DevicePath, devicePath, StringComparison.OrdinalIgnoreCase));
+        list.SelectedItem = match ?? choices.FirstOrDefault();
+    }
+
+    private static CameraChoice? SelectedCamera(ComboBox list) => list.SelectedItem as CameraChoice;
+
+    private void CameraAList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressCameraSelection || CameraBList is null)
+        {
+            return;
+        }
+
+        var chosenA = SelectedCamera(CameraAList);
+        var currentB = SelectedCamera(CameraBList);
+        if (!string.IsNullOrEmpty(chosenA?.DevicePath)
+            && string.Equals(chosenA.DevicePath, currentB?.DevicePath, StringComparison.OrdinalIgnoreCase))
+        {
+            _suppressCameraSelection = true;
+            SelectCamera(CameraBList, _previousCameraAPath);
+            _suppressCameraSelection = false;
+        }
+
+        _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
+        _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
+        RefreshCaptureModesForSelectedCameraA();
+    }
+
+    private void CameraBList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressCameraSelection || CameraAList is null)
+        {
+            return;
+        }
+
+        var chosenB = SelectedCamera(CameraBList);
+        var currentA = SelectedCamera(CameraAList);
+        if (!string.IsNullOrEmpty(chosenB?.DevicePath)
+            && string.Equals(chosenB.DevicePath, currentA?.DevicePath, StringComparison.OrdinalIgnoreCase))
+        {
+            _suppressCameraSelection = true;
+            SelectCamera(CameraAList, _previousCameraBPath);
+            _suppressCameraSelection = false;
+            RefreshCaptureModesForSelectedCameraA();
+        }
+
+        _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
+        _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
+    }
+
+    private void SwapCameras_Click(object sender, RoutedEventArgs e)
+    {
+        var pathA = SelectedCamera(CameraAList)?.DevicePath;
+        var pathB = SelectedCamera(CameraBList)?.DevicePath;
+        _suppressCameraSelection = true;
+        SelectCamera(CameraAList, pathB);
+        SelectCamera(CameraBList, pathA);
+        _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
+        _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
+        _suppressCameraSelection = false;
+        RefreshCaptureModesForSelectedCameraA();
+    }
+
+    private void RefreshCaptureModesForSelectedCameraA()
+    {
+        var selectedA = SelectedCamera(CameraAList);
+        var currentMode = CaptureModeList.SelectedItem as CaptureMode;
+        PopulateCaptureModes(
+            selectedA?.DevicePath,
+            selectedA?.FriendlyName,
+            currentMode?.Width ?? _settings.CaptureWidth,
+            currentMode?.Height ?? _settings.CaptureHeight,
+            currentMode?.FramesPerSecond ?? _settings.CaptureFramesPerSecond,
+            currentMode?.FourCc ?? _settings.CaptureFourCc);
+    }
+
+    private void PopulateCaptureModes(string? cameraAPath, string? cameraAName, int width, int height, double fps, string fourCc)
+    {
+        var offered = CameraModeLister.Recall(cameraAPath).ToList();
         var cameraReportedModes = offered.Count > 0;
-        var selected = offered.FirstOrDefault(mode => mode.Matches(
-            settings.CaptureWidth,
-            settings.CaptureHeight,
-            settings.CaptureFramesPerSecond,
-            settings.CaptureFourCc));
+        var selected = offered.FirstOrDefault(mode => mode.Matches(width, height, fps, fourCc));
         if (selected is null)
         {
             selected = new CaptureMode
             {
-                Width = settings.CaptureWidth,
-                Height = settings.CaptureHeight,
-                FramesPerSecond = settings.CaptureFramesPerSecond,
-                FourCc = settings.CaptureFourCc,
+                Width = width,
+                Height = height,
+                FramesPerSecond = fps,
+                FourCc = fourCc,
                 IsSavedRequest = cameraReportedModes
             };
             offered.Insert(0, selected);
@@ -50,17 +185,17 @@ public partial class SettingsWindow : Window
 
         CaptureModeList.ItemsSource = offered;
         CaptureModeList.SelectedItem = selected;
-        CaptureModeHint.Text = CaptureModeNote(settings, cameraReportedModes);
+        CaptureModeHint.Text = CaptureModeNote(cameraAPath, cameraAName, cameraReportedModes);
     }
 
-    private static string CaptureModeNote(AppSettings settings, bool cameraReportedModes)
+    private static string CaptureModeNote(string? cameraAPath, string? cameraAName, bool cameraReportedModes)
     {
-        if (string.IsNullOrEmpty(settings.CameraADevicePath))
+        if (string.IsNullOrEmpty(cameraAPath))
         {
             return "Assign Camera A to list its modes. Both cameras use the mode you pick.";
         }
 
-        var name = string.IsNullOrEmpty(settings.CameraAFriendlyName) ? "Camera A" : settings.CameraAFriendlyName;
+        var name = string.IsNullOrEmpty(cameraAName) ? "Camera A" : cameraAName;
         return cameraReportedModes
             ? $"Modes from {name}. Both cameras use the mode you pick."
             : $"{name} has not reported its modes yet. Both cameras use the mode you pick.";
@@ -207,6 +342,19 @@ public partial class SettingsWindow : Window
             return;
         }
 
+        var cameraA = SelectedCamera(CameraAList);
+        var cameraB = SelectedCamera(CameraBList);
+        if (!string.IsNullOrEmpty(cameraA?.DevicePath)
+            && string.Equals(cameraA.DevicePath, cameraB?.DevicePath, StringComparison.OrdinalIgnoreCase))
+        {
+            ShowInvalid("Camera A and Camera B cannot use the same camera.");
+            return;
+        }
+
+        _settings.CameraADevicePath = cameraA?.DevicePath;
+        _settings.CameraAFriendlyName = cameraA?.FriendlyName;
+        _settings.CameraBDevicePath = cameraB?.DevicePath;
+        _settings.CameraBFriendlyName = cameraB?.FriendlyName;
         _settings.TriggerSource = TriggerSources.Normalize(SelectedTrigger());
         _settings.TriggerThreshold = (int)Math.Round(ThresholdSlider.Value);
         _settings.SecondsBeforeImpact = before;
