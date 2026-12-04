@@ -29,7 +29,11 @@ public static class CameraEnumerator
                 {
                     moniker.GetDisplayName(bindContext, null!, out var devicePath);
                     var name = ReadFriendlyName(moniker) ?? $"Camera {index + 1}";
-                    cameras.Add(new CameraDevice(index, name, devicePath));
+                    // Skip Basler's DirectShow bridge filters ("Basler GenICam Source*") — native pylon gives full fps/ROI and avoids DirectShow lockups.
+                    if (!name.StartsWith("Basler GenICam Source", StringComparison.OrdinalIgnoreCase))
+                    {
+                        cameras.Add(new CameraDevice(index, name, devicePath));
+                    }
                 }
                 finally
                 {

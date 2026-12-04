@@ -15,7 +15,7 @@ public partial class BaslerSettingsWindow : Window
     private readonly DispatcherTimer _applyTimer = new() { Interval = TimeSpan.FromMilliseconds(90) };
     private readonly List<RoiPreset> _presets = [];
     private BaslerCameraSettingsSnapshot _latest;
-    private bool _suppress;
+    private bool _suppress = true;
     private bool _applying;
     private bool _pendingApply;
 
@@ -40,20 +40,26 @@ public partial class BaslerSettingsWindow : Window
 
         BuildPresets(initial);
         PopulateControls(initial);
-        Closing += (_, _) =>
+        Closing += async (_, _) =>
         {
             _applyTimer.Stop();
             if (DialogResult != true)
             {
-                _ = _applyLive(new BaslerCameraSettingsPatch(
-                    _initial.Width,
-                    _initial.Height,
-                    _initial.OffsetX,
-                    _initial.OffsetY,
-                    _initial.ExposureUs,
-                    _initial.GainDb,
-                    _initial.ReverseX,
-                    _initial.ReverseY));
+                try
+                {
+                    await _applyLive(new BaslerCameraSettingsPatch(
+                        _initial.Width,
+                        _initial.Height,
+                        _initial.OffsetX,
+                        _initial.OffsetY,
+                        _initial.ExposureUs,
+                        _initial.GainDb,
+                        _initial.ReverseX,
+                        _initial.ReverseY));
+                }
+                catch
+                {
+                }
             }
         };
     }
@@ -93,7 +99,7 @@ public partial class BaslerSettingsWindow : Window
     {
         _suppress = true;
         ExposureSlider.Minimum = Math.Max(50, snap.MinExposureUs);
-        ExposureSlider.Maximum = Math.Min(15000, Math.Max(snap.MaxExposureUs, snap.ExposureUs));
+        ExposureSlider.Maximum = Math.Min(25000, Math.Max(snap.MaxExposureUs, snap.ExposureUs));
         ExposureSlider.Value = Math.Clamp(snap.ExposureUs, ExposureSlider.Minimum, ExposureSlider.Maximum);
 
         GainSlider.Minimum = snap.MinGainDb;
@@ -132,6 +138,11 @@ public partial class BaslerSettingsWindow : Window
 
     private void UpdateLabels(double fps)
     {
+        if (ExposureValue is null || GainValue is null || OffsetXValue is null || OffsetYValue is null || FpsReadout is null)
+        {
+            return;
+        }
+
         ExposureValue.Text = string.Create(CultureInfo.InvariantCulture, $"{ExposureSlider.Value:0} µs ({ExposureSlider.Value / 1000.0:0.00} ms)");
         GainValue.Text = string.Create(CultureInfo.InvariantCulture, $"{GainSlider.Value:0.0} dB");
         OffsetXValue.Text = string.Create(CultureInfo.InvariantCulture, $"{OffsetXSlider.Value:0} px");

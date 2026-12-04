@@ -2273,28 +2273,36 @@ public partial class MainWindow : Window
     private async Task OpenBaslerSettingsAsync(bool isA, string path, CameraPreview preview)
     {
         var label = isA ? "Camera A" : "Camera B";
-        BaslerCameraSettingsSnapshot snapshot;
         try
         {
-            snapshot = await preview.RequestBaslerSettingsAsync();
+            BaslerCameraSettingsSnapshot snapshot;
+            try
+            {
+                snapshot = await preview.RequestBaslerSettingsAsync();
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"{label} Basler settings could not be read: {ex.Message}");
+                StatusDetail.Text = "The Basler camera is not open yet.";
+                return;
+            }
+
+            var friendly = isA ? _settings.CameraAFriendlyName : _settings.CameraBFriendlyName;
+            var title = string.IsNullOrWhiteSpace(friendly) ? $"{label} (Basler)" : $"{label} — {friendly}";
+            var dialog = new BaslerSettingsWindow(title, snapshot, patch => preview.RequestBaslerSettingsAsync(patch)) { Owner = this };
+            if (dialog.ShowDialog() == true && dialog.SavedPatch is { } saved)
+            {
+                var values = BaslerCameras.ToControlDictionary(saved);
+                _settings.CameraControls[path] = values;
+                SettingsStore.Save(_settings);
+                Log.Info($"{label} Basler settings saved: {saved.Width}x{saved.Height} (offset {saved.OffsetX},{saved.OffsetY}), exposure {saved.ExposureUs:0} us, gain {saved.GainDb:0.0} dB, flip=({saved.ReverseX},{saved.ReverseY}).");
+                StatusDetail.Text = "Basler camera settings saved.";
+            }
         }
         catch (Exception ex)
         {
-            Log.Warn($"{label} Basler settings could not be read: {ex.Message}");
-            StatusDetail.Text = "The Basler camera is not open yet.";
-            return;
-        }
-
-        var friendly = isA ? _settings.CameraAFriendlyName : _settings.CameraBFriendlyName;
-        var title = string.IsNullOrWhiteSpace(friendly) ? $"{label} (Basler)" : $"{label} — {friendly}";
-        var dialog = new BaslerSettingsWindow(title, snapshot, patch => preview.RequestBaslerSettingsAsync(patch)) { Owner = this };
-        if (dialog.ShowDialog() == true && dialog.SavedPatch is { } saved)
-        {
-            var values = BaslerCameras.ToControlDictionary(saved);
-            _settings.CameraControls[path] = values;
-            SettingsStore.Save(_settings);
-            Log.Info($"{label} Basler settings saved: {saved.Width}x{saved.Height} (offset {saved.OffsetX},{saved.OffsetY}), exposure {saved.ExposureUs:0} us, gain {saved.GainDb:0.0} dB, flip=({saved.ReverseX},{saved.ReverseY}).");
-            StatusDetail.Text = "Basler camera settings saved.";
+            Log.Error($"{label} Basler settings dialog failed.", ex);
+            StatusDetail.Text = $"Could not open Basler settings: {ex.Message}";
         }
     }
 

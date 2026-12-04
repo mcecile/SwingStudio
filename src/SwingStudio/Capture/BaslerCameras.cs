@@ -210,7 +210,9 @@ public static class BaslerCameras
                     {
                         firstFrameLogged = true;
                         var reported = ReadResultingFps(camera);
-                        Log.Info($"{label} Basler first frame {width}x{height} Mono8; camera reports {reported:0.##} fps.");
+                        Cv2.MinMaxLoc(monoMat, out double minVal, out double maxVal);
+                        var meanVal = Cv2.Mean(monoMat).Val0;
+                        Log.Info($"{label} Basler first frame {width}x{height} {result.PixelTypeValue}; luma min={minVal:0} mean={meanVal:0.0} max={maxVal:0}; camera reports {reported:0.##} fps.");
                         clock.Restart();
                         startupClock.Restart();
                         frames = 0;
@@ -268,7 +270,10 @@ public static class BaslerCameras
         catch (Exception ex)
         {
             Log.Error($"{label} Basler capture stopped with an error.", ex);
-            onError(ex.Message);
+            var message = ex.Message.Contains("exclusively opened", StringComparison.OrdinalIgnoreCase)
+                ? "Basler camera is open in another app (e.g. pylon Viewer). Close it or replug the camera."
+                : ex.Message;
+            onError(message);
         }
         finally
         {
@@ -296,7 +301,14 @@ public static class BaslerCameras
                 {
                 }
 
-                camera.Dispose();
+                try
+                {
+                    camera.Dispose();
+                }
+                catch
+                {
+                    GC.SuppressFinalize(camera);
+                }
             }
         }
     }
@@ -313,13 +325,36 @@ public static class BaslerCameras
         }
 
         var camera = new Camera(match);
-        camera.CameraOpened += (sender, args) => Configuration.AcquireContinuous(sender!, args);
-        camera.Open();
-        return camera;
+        try
+        {
+            camera.Open();
+            return camera;
+        }
+        catch
+        {
+            // Dispose eagerly and suppress finalization so a failed Open() never crashes the GC finalizer thread inside native pylon.
+            try
+            {
+                camera.Dispose();
+            }
+            catch
+            {
+            }
+
+            GC.SuppressFinalize(camera);
+            throw;
+        }
     }
 
     private static void ConfigureInitial(Camera camera, string label, IReadOnlyDictionary<string, double>? controls)
     {
+        // Configure continuous free-running acquisition directly (avoids registering a CameraOpened native callback).
+        TrySetEnum(camera, PLCamera.TriggerSelector, PLCamera.TriggerSelector.FrameStart);
+        TrySetEnum(camera, PLCamera.TriggerMode, PLCamera.TriggerMode.Off);
+        TrySetEnum(camera, PLCamera.TriggerSelector, PLCamera.TriggerSelector.AcquisitionStart);
+        TrySetEnum(camera, PLCamera.TriggerMode, PLCamera.TriggerMode.Off);
+        TrySetEnum(camera, PLCamera.AcquisitionMode, PLCamera.AcquisitionMode.Continuous);
+
         TrySetEnum(camera, PLCamera.PixelFormat, PLCamera.PixelFormat.Mono8);
         TrySetEnum(camera, PLCamera.ExposureAuto, PLCamera.ExposureAuto.Off);
         TrySetEnum(camera, PLCamera.GainAuto, PLCamera.GainAuto.Off);
@@ -337,8 +372,9 @@ public static class BaslerCameras
         }
         else
         {
-            // Sensible starting defaults for indoor IR golf: 1000 us (1 ms) shutter, full sensor
-            TrySetFloat(camera, PLCamera.ExposureTime, 1000);
+            // Visible indoor starting point while keeping full frame rate (2 ms shutter + 12 dB gain); user can tune live in Basler Settings.
+            TrySetFloat(camera, PLCamera.ExposureTime, 2000);
+            TrySetFloat(camera, PLCamera.Gain, 12.0);
         }
 
         var snap = ReadSnapshot(camera);
@@ -405,31 +441,21 @@ public static class BaslerCameras
         var xParam = camera.Parameters[PLCamera.OffsetX];
         var yParam = camera.Parameters[PLCamera.OffsetY];
 
-        var sensorW = (int)wParam.GetMaximum() + (int)xParam.GetValue();
-        var sensorH = (int)hParam.GetMaximum() + (int)yParam.GetValue();
-        if (camera.Parameters.Contains(PLCamera.SensorWidth))
-        {
-            sensorW = (int)camera.Parameters[PLCamera.SensorWidth].GetValue();
-        }
-
-        if (camera.Parameters.Contains(PLCamera.SensorHeight))
-        {
-            sensorH = (int)camera.Parameters[PLCamera.SensorHeight].GetValue();
-        }
-
         if (values.TryGetValue("RoiWidth", out var rw) && values.TryGetValue("RoiHeight", out var rh) && rw > 0 && rh > 0)
         {
-            // Reset offsets to 0 first so Width/Height can grow without exceeding sensor bounds.
+            // Reset offsets to 0 first so Width/Height can grow to their true maximum.
             if (xParam.IsWritable) xParam.TrySetValue(0);
             if (yParam.IsWritable) yParam.TrySetValue(0);
 
-            var targetW = Align((int)Math.Round(rw), (int)wParam.GetMinimum(), sensorW, (int)wParam.GetIncrement());
-            var targetH = Align((int)Math.Round(rh), (int)hParam.GetMinimum(), sensorH, (int)hParam.GetIncrement());
+            var maxW = (int)wParam.GetMaximum();
+            var maxH = (int)hParam.GetMaximum();
+            var targetW = Align((int)Math.Round(rw), (int)wParam.GetMinimum(), maxW, (int)wParam.GetIncrement());
+            var targetH = Align((int)Math.Round(rh), (int)hParam.GetMinimum(), maxH, (int)hParam.GetIncrement());
             if (wParam.IsWritable) wParam.TrySetValue(targetW);
             if (hParam.IsWritable) hParam.TrySetValue(targetH);
 
-            var maxOffX = Math.Max(0, sensorW - (int)wParam.GetValue());
-            var maxOffY = Math.Max(0, sensorH - (int)hParam.GetValue());
+            var maxOffX = (int)xParam.GetMaximum();
+            var maxOffY = (int)yParam.GetMaximum();
             var rawOffX = values.TryGetValue("RoiOffsetX", out var ox) && ox >= 0 ? (int)Math.Round(ox) : maxOffX / 2;
             var rawOffY = values.TryGetValue("RoiOffsetY", out var oy) && oy >= 0 ? (int)Math.Round(oy) : maxOffY / 2;
 
@@ -472,11 +498,11 @@ public static class BaslerCameras
         var curX = (int)xParam.GetValue();
         var curY = (int)yParam.GetValue();
 
-        var sensorW = camera.Parameters.Contains(PLCamera.SensorWidth)
-            ? (int)camera.Parameters[PLCamera.SensorWidth].GetValue()
+        var sensorW = camera.Parameters.Contains(PLCamera.WidthMax)
+            ? (int)camera.Parameters[PLCamera.WidthMax].GetValue()
             : curW + (int)xParam.GetMaximum();
-        var sensorH = camera.Parameters.Contains(PLCamera.SensorHeight)
-            ? (int)camera.Parameters[PLCamera.SensorHeight].GetValue()
+        var sensorH = camera.Parameters.Contains(PLCamera.HeightMax)
+            ? (int)camera.Parameters[PLCamera.HeightMax].GetValue()
             : curH + (int)yParam.GetMaximum();
 
         ReadFloatRange(camera, PLCamera.ExposureTime, 50, 20000, 1000, out var minExp, out var maxExp, out var curExp);
