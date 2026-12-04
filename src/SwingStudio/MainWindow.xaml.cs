@@ -2250,6 +2250,7 @@ public partial class MainWindow : Window
             }
         }
 
+        VisualImpactDetector.ResetSyncEstimate();
         _settings.CameraControls.TryGetValue(path, out var controls);
         if (BaslerCameras.IsBaslerPath(path))
         {

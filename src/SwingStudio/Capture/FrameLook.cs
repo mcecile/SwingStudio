@@ -40,6 +40,22 @@ public static class FrameLook
 
     public static void ApplyGray(Mat frame, Mat destination)
     {
+        if (frame.Width >= 1000)
+        {
+            // Skip unsharp mask on high-res (e.g. 1280x800) ELP frames so high-gain sensor grain isn't amplified.
+            if (frame.Channels() == 1)
+            {
+                Cv2.LUT(frame, Lut, destination);
+            }
+            else
+            {
+                using var gray = ToGray(frame);
+                Cv2.LUT(gray, Lut, destination);
+            }
+
+            return;
+        }
+
         using var lifted = new Mat();
         if (frame.Channels() == 1)
         {

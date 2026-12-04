@@ -11,6 +11,18 @@ public static class VisualImpactDetector
         public double MidpointMs => (LastPresentMs + FirstGoneMs) * 0.5;
     }
 
+    private static readonly object SyncGate = new();
+    private static double? _lastMeasuredSkewMs;
+
+    /// <summary>Clears the remembered A-vs-B capture latency offset (call when cameras or resolution change).</summary>
+    public static void ResetSyncEstimate()
+    {
+        lock (SyncGate)
+        {
+            _lastMeasuredSkewMs = null;
+        }
+    }
+
     public static double? Detect(FrameSlice cameraA, FrameSlice cameraB, double windowStartMs, double triggerMs)
     {
         var hitA = DetectCamera(cameraA, windowStartMs, triggerMs);
@@ -19,10 +31,16 @@ public static class VisualImpactDetector
         if (hitA is { } a && hitB is { } b)
         {
             var diffMs = a.MidpointMs - b.MidpointMs;
-            if (Math.Abs(diffMs) <= 65)
+            if (Math.Abs(diffMs) <= 80)
             {
+                lock (SyncGate)
+                {
+                    // Remember A-vs-B skew (smoothed) so even a swing where only one camera sees the ball stays synced.
+                    _lastMeasuredSkewMs = _lastMeasuredSkewMs is double prev ? prev * 0.5 + diffMs * 0.5 : diffMs;
+                }
+
                 // Pick the lower-latency / closer-to-trigger camera as reference (e.g. native USB3 Basler arrives right on ProTee's trigger,
-                // whereas DirectShow MJPG cameras can buffer 10-40 ms behind), then shift the lagging camera so both hit impact simultaneously.
+                // whereas DirectShow MJPG cameras can buffer 10-45 ms behind), then shift the lagging camera so both hit impact simultaneously.
                 var useBAsRef = Math.Abs(b.MidpointMs - triggerMs) <= Math.Abs(a.MidpointMs - triggerMs);
                 var reference = useBAsRef ? b.MidpointMs : a.MidpointMs;
                 if (Math.Abs(diffMs) >= 2.0)
@@ -30,18 +48,18 @@ public static class VisualImpactDetector
                     if (useBAsRef)
                     {
                         cameraA.ShiftTimestamps(-diffMs);
-                        Log.Info($"Visual impact detected at {reference:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}] shifted {-diffMs:+0.1;-0.1} ms to sync with B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
+                        Log.Info($"Visual impact detected at {reference:0.0} ms (trigger {triggerMs:0.0} ms; A=[{a.LastPresentMs:0.0}..{a.FirstGoneMs:0.0}] shifted {-diffMs:+0.0;-0.0} ms to sync with B=[{b.LastPresentMs:0.0}..{b.FirstGoneMs:0.0}]).");
                     }
                     else
                     {
                         cameraB.ShiftTimestamps(diffMs);
-                        Log.Info($"Visual impact detected at {reference:0.1} ms (trigger {triggerMs:0.1} ms; B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}] shifted {diffMs:+0.1;-0.1} ms to sync with A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}]).");
+                        Log.Info($"Visual impact detected at {reference:0.0} ms (trigger {triggerMs:0.0} ms; B=[{b.LastPresentMs:0.0}..{b.FirstGoneMs:0.0}] shifted {diffMs:+0.0;-0.0} ms to sync with A=[{a.LastPresentMs:0.0}..{a.FirstGoneMs:0.0}]).");
                     }
                 }
                 else
                 {
                     var avg = (a.MidpointMs + b.MidpointMs) * 0.5;
-                    Log.Info($"Visual impact detected at {avg:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}], B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
+                    Log.Info($"Visual impact detected at {avg:0.0} ms (trigger {triggerMs:0.0} ms; A=[{a.LastPresentMs:0.0}..{a.FirstGoneMs:0.0}], B=[{b.LastPresentMs:0.0}..{b.FirstGoneMs:0.0}]).");
                     return Math.Round(avg, 1);
                 }
 
@@ -49,25 +67,49 @@ public static class VisualImpactDetector
             }
 
             var chosen = a.Score >= b.Score ? a.MidpointMs : b.MidpointMs;
-            Log.Info($"Visual impact detected at {chosen:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}], B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
+            Log.Info($"Visual impact detected at {chosen:0.0} ms (trigger {triggerMs:0.0} ms; A=[{a.LastPresentMs:0.0}..{a.FirstGoneMs:0.0}], B=[{b.LastPresentMs:0.0}..{b.FirstGoneMs:0.0}]).");
             return Math.Round(chosen, 1);
+        }
+
+        double? rememberedSkew;
+        lock (SyncGate)
+        {
+            rememberedSkew = _lastMeasuredSkewMs;
         }
 
         if (hitA is { } onlyA)
         {
             var ms = Math.Round(onlyA.MidpointMs, 1);
-            Log.Info($"Visual impact detected at {ms:0.1} ms from Camera A (trigger {triggerMs:0.1} ms; A=[{onlyA.LastPresentMs:0.1}..{onlyA.FirstGoneMs:0.1}]).");
+            if (rememberedSkew is double skew && Math.Abs(skew) >= 2.0 && cameraB.Frames.Count > 0)
+            {
+                cameraB.ShiftTimestamps(skew);
+                Log.Info($"Visual impact detected at {ms:0.0} ms from Camera A (trigger {triggerMs:0.0} ms; A=[{onlyA.LastPresentMs:0.0}..{onlyA.FirstGoneMs:0.0}]; applied remembered B shift {skew:+0.0;-0.0} ms).");
+            }
+            else
+            {
+                Log.Info($"Visual impact detected at {ms:0.0} ms from Camera A (trigger {triggerMs:0.0} ms; A=[{onlyA.LastPresentMs:0.0}..{onlyA.FirstGoneMs:0.0}]).");
+            }
+
             return ms;
         }
 
         if (hitB is { } onlyB)
         {
             var ms = Math.Round(onlyB.MidpointMs, 1);
-            Log.Info($"Visual impact detected at {ms:0.1} ms from Camera B (trigger {triggerMs:0.1} ms; B=[{onlyB.LastPresentMs:0.1}..{onlyB.FirstGoneMs:0.1}]).");
+            if (rememberedSkew is double skew && Math.Abs(skew) >= 2.0 && cameraA.Frames.Count > 0)
+            {
+                cameraA.ShiftTimestamps(-skew);
+                Log.Info($"Visual impact detected at {ms:0.0} ms from Camera B (trigger {triggerMs:0.0} ms; B=[{onlyB.LastPresentMs:0.0}..{onlyB.FirstGoneMs:0.0}]; applied remembered A shift {-skew:+0.0;-0.0} ms).");
+            }
+            else
+            {
+                Log.Info($"Visual impact detected at {ms:0.0} ms from Camera B (trigger {triggerMs:0.0} ms; B=[{onlyB.LastPresentMs:0.0}..{onlyB.FirstGoneMs:0.0}]).");
+            }
+
             return ms;
         }
 
-        Log.Info($"Visual ball departure not found near {triggerMs:0.1} ms; using trigger time.");
+        Log.Info($"Visual ball departure not found near {triggerMs:0.0} ms; using trigger time.");
         return null;
     }
 
@@ -132,8 +174,9 @@ public static class VisualImpactDetector
         var searchEnd = triggerMs + 150;
         CameraHit? best = null;
 
-        // Multi-threshold scan isolates a bright golf ball (diff 150-220) even when faint mat shadows (diff 25-35) surround it.
-        foreach (var diffThresh in new[] { 140, 110, 75, 48, 28 })
+        // Multi-threshold scan isolates a bright golf ball (diff 150-220) even when faint mat shadows (diff 25-35) surround it,
+        // and still catches dimmer balls in lower-gain 1280x800 frames.
+        foreach (var diffThresh in new[] { 140, 110, 75, 48, 28, 20 })
         {
             using var mask = new Mat();
             Cv2.Threshold(diffRoi, mask, diffThresh, 255, ThresholdTypes.Binary);
@@ -180,7 +223,7 @@ public static class VisualImpactDetector
 
                 var drop = preMax - postMax;
                 var contrast = preMax - outerMean;
-                if (preMax < 80 || drop < 35 || contrast < 25)
+                if (preMax < 55 || drop < 25 || contrast < 18)
                 {
                     continue;
                 }
@@ -203,7 +246,7 @@ public static class VisualImpactDetector
                     continue;
                 }
 
-                var threshold = postMax + drop * 0.45;
+                var threshold = postMax + drop * 0.55;
                 var startPresent = 0;
                 for (var i = 0; i < Math.Min(5, series.Count); i++)
                 {
