@@ -187,6 +187,17 @@ public sealed class FrameSlice : IDisposable
 {
     internal List<FrameRing.TimedFrame> Frames { get; } = [];
 
+    public FrameSlice Retain()
+    {
+        var copy = new FrameSlice();
+        foreach (var frame in Frames)
+        {
+            copy.Frames.Add(frame.Retain());
+        }
+
+        return copy;
+    }
+
     public void Dispose()
     {
         foreach (var frame in Frames)

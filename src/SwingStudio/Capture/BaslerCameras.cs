@@ -25,6 +25,14 @@ public sealed record BaslerCameraSettingsSnapshot(
     double MinGainDb,
     double MaxGainDb,
     double GainDb,
+    bool CanGamma,
+    double MinGamma,
+    double MaxGamma,
+    double Gamma,
+    bool CanBinning,
+    bool CanSumBinning,
+    int Binning,
+    bool BinningSum,
     bool CanReverseX,
     bool ReverseX,
     bool CanReverseY,
@@ -38,6 +46,9 @@ public sealed record BaslerCameraSettingsPatch(
     int OffsetY,
     double ExposureUs,
     double GainDb,
+    double Gamma,
+    int Binning,
+    bool BinningSum,
     bool ReverseX,
     bool ReverseY);
 
@@ -98,12 +109,15 @@ public static class BaslerCameras
 
     public static Dictionary<string, double> ToControlDictionary(BaslerCameraSettingsPatch patch) => new()
     {
+        ["Binning"] = patch.Binning,
+        ["BinningSum"] = patch.BinningSum ? 1 : 0,
         ["RoiWidth"] = patch.Width,
         ["RoiHeight"] = patch.Height,
         ["RoiOffsetX"] = patch.OffsetX,
         ["RoiOffsetY"] = patch.OffsetY,
         ["ExposureUs"] = Math.Round(patch.ExposureUs, 1),
         ["GainDb"] = Math.Round(patch.GainDb, 2),
+        ["Gamma"] = Math.Round(patch.Gamma, 2),
         ["ReverseX"] = patch.ReverseX ? 1 : 0,
         ["ReverseY"] = patch.ReverseY ? 1 : 0
     };
@@ -369,16 +383,26 @@ public static class BaslerCameras
         if (controls is not null && controls.Count > 0)
         {
             ApplyControlsLocked(camera, controls);
+            // If older saved controls didn't specify Gamma yet, apply a smooth shadow-lifting default (0.60) in 12-bit hardware.
+            if (!controls.ContainsKey("Gamma"))
+            {
+                ApplyGamma(camera, 0.60);
+            }
         }
         else
         {
-            // Visible indoor starting point while keeping full frame rate (2 ms shutter + 12 dB gain); user can tune live in Basler Settings.
-            TrySetFloat(camera, PLCamera.ExposureTime, 2000);
-            TrySetFloat(camera, PLCamera.Gain, 12.0);
+            // Default to 2x2 Sum binning (full wide-angle FOV at 728x544, 2-4x brighter, 4x faster saves),
+            // 800 us shutter (avoids ProTee/IR strobe ghosting), 6 dB gain, and 0.60 hardware gamma.
+            ApplyBinning(camera, 2, useSum: true);
+            ResetFullRoi(camera);
+            TrySetFloat(camera, PLCamera.ExposureTime, 800);
+            TrySetFloat(camera, PLCamera.Gain, 6.0);
+            ApplyGamma(camera, 0.60);
         }
 
         var snap = ReadSnapshot(camera);
-        Log.Info($"{label} Basler opened: {snap.Width}x{snap.Height} (offset {snap.OffsetX},{snap.OffsetY}), exposure {snap.ExposureUs:0} us, gain {snap.GainDb:0.0} dB, expected {snap.ResultingFrameRate:0.0} fps.");
+        var binLabel = snap.Binning > 1 ? $"{snap.Binning}x{snap.Binning} {(snap.BinningSum ? "Sum" : "Avg")}" : "1x1";
+        Log.Info($"{label} Basler opened: {snap.Width}x{snap.Height} (bin {binLabel}, offset {snap.OffsetX},{snap.OffsetY}), exposure {snap.ExposureUs:0} us, gain {snap.GainDb:0.0} dB, gamma {snap.Gamma:0.00}, expected {snap.ResultingFrameRate:0.0} fps.");
     }
 
     private static void HandleSettingsRequest(Camera camera, string label, BaslerSettingsRequest request)
@@ -388,15 +412,15 @@ public static class BaslerCameras
         {
             if (request.Patch is { } patch)
             {
-                var roiChanged = HasRoiChanged(camera, patch);
-                if (roiChanged && grabber is { IsGrabbing: true })
+                var geometryChanged = HasGeometryChanged(camera, patch);
+                if (geometryChanged && grabber is { IsGrabbing: true })
                 {
                     grabber.Stop();
                 }
 
                 ApplyControlsLocked(camera, ToControlDictionary(patch));
 
-                if (roiChanged && grabber is { IsGrabbing: false })
+                if (geometryChanged && grabber is { IsGrabbing: false })
                 {
                     grabber.Start(GrabStrategy.OneByOne, GrabLoop.ProvidedByUser);
                 }
@@ -422,7 +446,7 @@ public static class BaslerCameras
         }
     }
 
-    private static bool HasRoiChanged(Camera camera, BaslerCameraSettingsPatch patch)
+    private static bool HasGeometryChanged(Camera camera, BaslerCameraSettingsPatch patch)
     {
         var curW = (int)camera.Parameters[PLCamera.Width].GetValue();
         var curH = (int)camera.Parameters[PLCamera.Height].GetValue();
@@ -430,8 +454,11 @@ public static class BaslerCameras
         var curY = (int)camera.Parameters[PLCamera.OffsetY].GetValue();
         var curRevX = camera.Parameters.Contains(PLCamera.ReverseX) && camera.Parameters[PLCamera.ReverseX].GetValue();
         var curRevY = camera.Parameters.Contains(PLCamera.ReverseY) && camera.Parameters[PLCamera.ReverseY].GetValue();
-        return curW != patch.Width || curH != patch.Height || curX != patch.OffsetX || curY != patch.OffsetY
-            || curRevX != patch.ReverseX || curRevY != patch.ReverseY;
+        ReadBinning(camera, out _, out _, out var curBin, out var curSum);
+        return patch.Width <= 0 || patch.Height <= 0
+            || curW != patch.Width || curH != patch.Height || curX != patch.OffsetX || curY != patch.OffsetY
+            || curRevX != patch.ReverseX || curRevY != patch.ReverseY
+            || curBin != patch.Binning || (patch.Binning > 1 && curSum != patch.BinningSum);
     }
 
     private static void ApplyControlsLocked(Camera camera, IReadOnlyDictionary<string, double> values)
@@ -440,6 +467,22 @@ public static class BaslerCameras
         var hParam = camera.Parameters[PLCamera.Height];
         var xParam = camera.Parameters[PLCamera.OffsetX];
         var yParam = camera.Parameters[PLCamera.OffsetY];
+
+        // Binning must be applied before ROI because it changes WidthMax/HeightMax.
+        var binningChanged = false;
+        if (values.TryGetValue("Binning", out var binVal) && binVal >= 1)
+        {
+            var desiredBin = Math.Clamp((int)Math.Round(binVal), 1, 2);
+            var desiredSum = !values.TryGetValue("BinningSum", out var sumVal) || sumVal >= 0.5;
+            ReadBinning(camera, out var canBin, out _, out var curBin, out var curSum);
+            if (canBin && (curBin != desiredBin || (desiredBin > 1 && curSum != desiredSum)))
+            {
+                if (xParam.IsWritable) xParam.TrySetValue(0);
+                if (yParam.IsWritable) yParam.TrySetValue(0);
+                ApplyBinning(camera, desiredBin, desiredSum);
+                binningChanged = true;
+            }
+        }
 
         if (values.TryGetValue("RoiWidth", out var rw) && values.TryGetValue("RoiHeight", out var rh) && rw > 0 && rh > 0)
         {
@@ -464,6 +507,10 @@ public static class BaslerCameras
             if (xParam.IsWritable) xParam.TrySetValue(alignedX);
             if (yParam.IsWritable) yParam.TrySetValue(alignedY);
         }
+        else if (binningChanged || (values.TryGetValue("RoiWidth", out var zW) && zW <= 0))
+        {
+            ResetFullRoi(camera);
+        }
 
         if (values.TryGetValue("ReverseX", out var revX))
         {
@@ -484,6 +531,79 @@ public static class BaslerCameras
         {
             TrySetFloat(camera, PLCamera.Gain, gain);
         }
+
+        if (values.TryGetValue("Gamma", out var gamma) && gamma > 0)
+        {
+            ApplyGamma(camera, gamma);
+        }
+    }
+
+    private static void ResetFullRoi(Camera camera)
+    {
+        var wParam = camera.Parameters[PLCamera.Width];
+        var hParam = camera.Parameters[PLCamera.Height];
+        var xParam = camera.Parameters[PLCamera.OffsetX];
+        var yParam = camera.Parameters[PLCamera.OffsetY];
+        if (xParam.IsWritable) xParam.TrySetValue(0);
+        if (yParam.IsWritable) yParam.TrySetValue(0);
+        if (wParam.IsWritable) wParam.TrySetValue((int)wParam.GetMaximum());
+        if (hParam.IsWritable) hParam.TrySetValue((int)hParam.GetMaximum());
+    }
+
+    private static void ApplyBinning(Camera camera, int factor, bool useSum)
+    {
+        var mode = useSum ? "Sum" : "Average";
+        TrySetEnum(camera, PLCamera.BinningHorizontalMode, mode);
+        TrySetEnum(camera, PLCamera.BinningVerticalMode, mode);
+        TrySetEnum(camera, PLCamera.BinningModeHorizontal, mode);
+        TrySetEnum(camera, PLCamera.BinningModeVertical, mode);
+
+        if (camera.Parameters.Contains(PLCamera.BinningHorizontal) && camera.Parameters[PLCamera.BinningHorizontal].IsWritable)
+        {
+            var p = camera.Parameters[PLCamera.BinningHorizontal];
+            p.TrySetValue(Math.Clamp(factor, (int)p.GetMinimum(), (int)p.GetMaximum()));
+        }
+
+        if (camera.Parameters.Contains(PLCamera.BinningVertical) && camera.Parameters[PLCamera.BinningVertical].IsWritable)
+        {
+            var p = camera.Parameters[PLCamera.BinningVertical];
+            p.TrySetValue(Math.Clamp(factor, (int)p.GetMinimum(), (int)p.GetMaximum()));
+        }
+    }
+
+    private static void ReadBinning(Camera camera, out bool canBinning, out bool canSum, out int factor, out bool isSum)
+    {
+        canBinning = camera.Parameters.Contains(PLCamera.BinningHorizontal)
+            && camera.Parameters.Contains(PLCamera.BinningVertical)
+            && camera.Parameters[PLCamera.BinningHorizontal].IsReadable
+            && camera.Parameters[PLCamera.BinningHorizontal].GetMaximum() >= 2
+            && camera.Parameters[PLCamera.BinningVertical].GetMaximum() >= 2;
+        factor = canBinning ? (int)camera.Parameters[PLCamera.BinningHorizontal].GetValue() : 1;
+
+        canSum = false;
+        isSum = false;
+        IEnumParameter? modeParam = null;
+        if (camera.Parameters.Contains(PLCamera.BinningHorizontalMode))
+        {
+            modeParam = camera.Parameters[PLCamera.BinningHorizontalMode];
+        }
+        else if (camera.Parameters.Contains(PLCamera.BinningModeHorizontal))
+        {
+            modeParam = camera.Parameters[PLCamera.BinningModeHorizontal];
+        }
+
+        if (modeParam is { IsReadable: true })
+        {
+            canSum = modeParam.CanSetValue("Sum");
+            isSum = string.Equals(modeParam.GetValue(), "Sum", StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void ApplyGamma(Camera camera, double gamma)
+    {
+        TrySetBool(camera, PLCamera.GammaEnable, true);
+        TrySetEnum(camera, PLCamera.GammaSelector, "User");
+        TrySetFloat(camera, PLCamera.Gamma, gamma);
     }
 
     private static BaslerCameraSettingsSnapshot ReadSnapshot(Camera camera)
@@ -507,6 +627,9 @@ public static class BaslerCameras
 
         ReadFloatRange(camera, PLCamera.ExposureTime, 50, 20000, 1000, out var minExp, out var maxExp, out var curExp);
         ReadFloatRange(camera, PLCamera.Gain, 0, 24, 0, out var minGain, out var maxGain, out var curGain);
+        var canGamma = camera.Parameters.Contains(PLCamera.Gamma) && camera.Parameters[PLCamera.Gamma].IsReadable;
+        ReadFloatRange(camera, PLCamera.Gamma, 0.25, 2.0, 1.0, out var minGamma, out var maxGamma, out var curGamma);
+        ReadBinning(camera, out var canBinning, out var canSumBinning, out var binning, out var binningSum);
 
         var canRevX = camera.Parameters.Contains(PLCamera.ReverseX) && camera.Parameters[PLCamera.ReverseX].IsReadable;
         var canRevY = camera.Parameters.Contains(PLCamera.ReverseY) && camera.Parameters[PLCamera.ReverseY].IsReadable;
@@ -532,6 +655,14 @@ public static class BaslerCameras
             MinGainDb: minGain,
             MaxGainDb: maxGain,
             GainDb: curGain,
+            CanGamma: canGamma,
+            MinGamma: minGamma,
+            MaxGamma: maxGamma,
+            Gamma: curGamma,
+            CanBinning: canBinning,
+            CanSumBinning: canSumBinning,
+            Binning: binning,
+            BinningSum: binningSum,
             CanReverseX: canRevX,
             ReverseX: revX,
             CanReverseY: canRevY,

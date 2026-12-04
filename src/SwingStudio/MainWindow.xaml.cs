@@ -63,7 +63,9 @@ public partial class MainWindow : Window
     private readonly Queue<PendingTake> _pendingTakes = new();
     private bool _playing;
     private bool _showingTake;
-    private bool _enhancePlayback = true;
+    private bool _enhancePlaybackA = true;
+    private bool _enhancePlaybackB = true;
+    private int _takeSequence;
     private bool _sliderInternal;
     private bool _scrubbing;
     private string? _lastTakeFolder;
@@ -362,7 +364,7 @@ public partial class MainWindow : Window
     {
         if (string.IsNullOrEmpty(_loadedFolder) || SwingCatalog.ReadSession(_loadedFolder) is not SwingSession session)
         {
-            StatusDetail.Text = "Nothing to save yet.";
+            StatusDetail.Text = _writing ? "Still finishing save — try again in a second." : "Nothing to save yet.";
             return;
         }
 
@@ -1123,8 +1125,10 @@ public partial class MainWindow : Window
             _strikeActive = false;
         }
 
-        _pendingTakes.Enqueue(new PendingTake
+        var takeSequence = ++_takeSequence;
+        var pending = new PendingTake
         {
+            Sequence = takeSequence,
             Session = session,
             FramesA = framesA,
             FramesB = framesB,
@@ -1134,11 +1138,54 @@ public partial class MainWindow : Window
             TriggerThreshold = triggerThreshold,
             Keep = keep,
             SessionRoot = sessionRoot
-        });
-        _saving = true;
-        StatusDetail.Text = "Saving swing…";
+        };
+        var playA = framesA.Retain();
+        var playB = framesB.Retain();
+        var enhanceA = !BaslerCameras.IsBaslerPath(session.CameraADevicePath);
+        var enhanceB = !BaslerCameras.IsBaslerPath(session.CameraBDevicePath);
+
         Log.Info($"Saving take: {framesA.Frames.Count} Camera A frames, {framesB.Frames.Count} Camera B frames, {audio.Packets.Count} audio packets, {(windowEnd - windowStart) / 1000:0.00} s window.");
-        WriteNextTake();
+
+        // Resolve visual/audio impact time quickly (~50-80 ms) so auto-replay starts immediately while MP4 encoding runs in the background.
+        Task.Run(() =>
+        {
+            try
+            {
+                TakeWriter.ResolveContact(session, playA, playB, audio, windowStart, triggerMs, triggerThreshold);
+                pending.ContactResolved = true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Pre-replay contact resolution failed.", ex);
+            }
+
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_closing)
+                {
+                    playA.Dispose();
+                    playB.Dispose();
+                    pending.DisposeFrames();
+                    return;
+                }
+
+                _pendingTakes.Enqueue(pending);
+                WriteNextTake();
+
+                if (_strikeActive || takeSequence != _takeSequence)
+                {
+                    playA.Dispose();
+                    playB.Dispose();
+                    return;
+                }
+
+                // Clear loaded folder until FinishWrite writes manifest.json, while starting replay immediately.
+                _loadedFolder = null;
+                LoadDrawings();
+                LoadTempo(session.ContactMs);
+                StartPlayback(playA, playB, windowStart, enhanceA, enhanceB);
+            });
+        });
     }
 
     private void WriteNextTake()
@@ -1155,7 +1202,7 @@ public partial class MainWindow : Window
             try
             {
                 var timer = Stopwatch.StartNew();
-                TakeWriter.Write(pending.Session, pending.FramesA, pending.FramesB, pending.Audio, pending.WindowStart, pending.TriggerMs, pending.TriggerThreshold);
+                TakeWriter.Write(pending.Session, pending.FramesA, pending.FramesB, pending.Audio, pending.WindowStart, pending.TriggerMs, pending.TriggerThreshold, pending.ContactResolved);
                 Log.Info($"Saved take {System.IO.Path.GetFileName(pending.Session.FolderPath)} in {timer.ElapsedMilliseconds} ms: contact {pending.Session.ContactMs:0.0} ms, trigger {pending.TriggerMs:0.0} ms.");
                 SwingCatalog.Trim(pending.SessionRoot, pending.Keep, pending.Session.FolderPath, _namingFolder);
                 Dispatcher.BeginInvoke(() => FinishWrite(pending, null));
@@ -1177,9 +1224,10 @@ public partial class MainWindow : Window
     private void FinishWrite(PendingTake pending, Exception? error)
     {
         _writing = false;
+        pending.DisposeFrames();
+
         if (_closing)
         {
-            pending.DisposeFrames();
             DisposePendingTakes();
             _saving = false;
             return;
@@ -1187,11 +1235,10 @@ public partial class MainWindow : Window
 
         if (error is not null)
         {
-            pending.DisposeFrames();
             if (_pendingTakes.Count == 0)
             {
                 _saving = false;
-                if (!_strikeActive)
+                if (!_strikeActive && !_showingTake)
                 {
                     StatusDetail.Text = error.Message;
                 }
@@ -1199,40 +1246,26 @@ public partial class MainWindow : Window
                 return;
             }
 
-            if (!_strikeActive)
-            {
-                StatusDetail.Text = "Saving swing…";
-            }
-
-            WriteNextTake();
-            return;
-        }
-
-        if (_strikeActive || _pendingTakes.Count > 0)
-        {
-            pending.DisposeFrames();
-            RefreshSwingList();
-            if (_pendingTakes.Count == 0)
-            {
-                _saving = false;
-                return;
-            }
-
-            if (!_strikeActive)
-            {
-                StatusDetail.Text = "Saving swing…";
-            }
-
             WriteNextTake();
             return;
         }
 
         _lastTakeFolder = pending.Session.FolderPath;
-        _loadedFolder = pending.Session.FolderPath;
-        LoadDrawings();
-        LoadTempo(pending.Session.ContactMs);
+        if (pending.Sequence == _takeSequence && _loadedFolder is null)
+        {
+            _loadedFolder = pending.Session.FolderPath;
+            LoadDrawings();
+        }
+
         RefreshSwingList();
-        StartPlayback(pending.FramesA, pending.FramesB, pending.WindowStart);
+        if (_pendingTakes.Count > 0)
+        {
+            WriteNextTake();
+        }
+        else
+        {
+            _saving = false;
+        }
     }
 
     private void DisposePendingTakes()
@@ -1243,9 +1276,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void StartPlayback(FrameSlice framesA, FrameSlice framesB, double windowStart)
+    private void StartPlayback(FrameSlice framesA, FrameSlice framesB, double windowStart, bool enhanceA = true, bool enhanceB = true)
     {
-        if (!HoldFrames(framesA, framesB, windowStart))
+        if (!HoldFrames(framesA, framesB, windowStart, enhanceA, enhanceB))
         {
             _saving = false;
             StatusDetail.Text = "";
@@ -1256,7 +1289,7 @@ public partial class MainWindow : Window
         ResumePlayback(fromStart: true);
     }
 
-    private bool HoldFrames(FrameSlice framesA, FrameSlice framesB, double windowStart, bool enhancePlayback = true)
+    private bool HoldFrames(FrameSlice framesA, FrameSlice framesB, double windowStart, bool enhanceA = true, bool enhanceB = true)
     {
         var length = TakeLength(framesA, framesB, windowStart);
         if (length <= 0)
@@ -1280,7 +1313,8 @@ public partial class MainWindow : Window
 
         _playbackWindowStart = windowStart;
         _takeLengthMs = length;
-        _enhancePlayback = enhancePlayback;
+        _enhancePlaybackA = enhanceA;
+        _enhancePlaybackB = enhanceB;
         UpdateTempoControls();
         RedrawTempoMarkers();
         return true;
@@ -1328,7 +1362,7 @@ public partial class MainWindow : Window
                         return;
                     }
 
-                    if (!HoldFrames(loaded.CameraA, loaded.CameraB, 0, enhancePlayback: false))
+                    if (!HoldFrames(loaded.CameraA, loaded.CameraB, 0, enhanceA: false, enhanceB: false))
                     {
                         Log.Warn($"Swing {folder} has no video.");
                         _opening = false;
@@ -1606,15 +1640,15 @@ public partial class MainWindow : Window
 
     private void ShowCurrentFrame(bool forceRedraw = false)
     {
-        var changedA = ShowPlaybackPane(_playbackA, CameraAImage, ref _shownA);
-        var changedB = ShowPlaybackPane(_playbackB, CameraBImage, ref _shownB);
+        var changedA = ShowPlaybackPane(_playbackA, CameraAImage, ref _shownA, _enhancePlaybackA);
+        var changedB = ShowPlaybackPane(_playbackB, CameraBImage, ref _shownB, _enhancePlaybackB);
         if (forceRedraw || changedA || changedB)
         {
             RedrawDrawings();
         }
     }
 
-    private bool ShowPlaybackPane(FrameSlice? slice, Image image, ref int shownIndex)
+    private bool ShowPlaybackPane(FrameSlice? slice, Image image, ref int shownIndex, bool enhance)
     {
         if (slice is null || slice.Frames.Count == 0)
         {
@@ -1625,7 +1659,7 @@ public partial class MainWindow : Window
         if (index != shownIndex)
         {
             shownIndex = index;
-            image.Source = CameraPreview.CopyFrame(slice.Frames[index].Frame, _enhancePlayback);
+            image.Source = CameraPreview.CopyFrame(slice.Frames[index].Frame, enhance);
             return true;
         }
 
@@ -2295,7 +2329,8 @@ public partial class MainWindow : Window
                 var values = BaslerCameras.ToControlDictionary(saved);
                 _settings.CameraControls[path] = values;
                 SettingsStore.Save(_settings);
-                Log.Info($"{label} Basler settings saved: {saved.Width}x{saved.Height} (offset {saved.OffsetX},{saved.OffsetY}), exposure {saved.ExposureUs:0} us, gain {saved.GainDb:0.0} dB, flip=({saved.ReverseX},{saved.ReverseY}).");
+                var binLabel = saved.Binning > 1 ? $"{saved.Binning}x{saved.Binning} {(saved.BinningSum ? "Sum" : "Avg")}" : "1x1";
+                Log.Info($"{label} Basler settings saved: {saved.Width}x{saved.Height} (bin {binLabel}, offset {saved.OffsetX},{saved.OffsetY}), exposure {saved.ExposureUs:0} us, gain {saved.GainDb:0.0} dB, gamma {saved.Gamma:0.00}, flip=({saved.ReverseX},{saved.ReverseY}).");
                 StatusDetail.Text = "Basler camera settings saved.";
             }
         }
@@ -2394,6 +2429,10 @@ public partial class MainWindow : Window
 
     private sealed class PendingTake
     {
+        public required int Sequence { get; init; }
+
+        public bool ContactResolved { get; set; }
+
         public required SwingSession Session { get; init; }
 
         public required FrameSlice FramesA { get; init; }

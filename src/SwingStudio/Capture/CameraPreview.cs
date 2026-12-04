@@ -225,8 +225,8 @@ public sealed class CameraPreview : IDisposable
                                 return;
                             }
 
-                            FrameLook.ApplyGray(previewGray, previewLook);
-                            var bitmap = ToBitmap(previewLook, PixelFormats.Gray8);
+                            // Basler uses 12-bit hardware Gamma on the sensor; skip ELP MJPG black-floor clipping & sharpening.
+                            var bitmap = ToBitmap(previewGray, PixelFormats.Gray8);
                             _dispatcher.BeginInvoke(() =>
                             {
                                 if (IsCurrent(generation))
@@ -498,7 +498,7 @@ public sealed class CameraPreview : IDisposable
     {
         if (enhance)
         {
-            using var look = FrameLook.ApplyGray(frame);
+            using var look = FrameLook.ApplyGrayFast(frame);
             return ToBitmap(look, PixelFormats.Gray8);
         }
 

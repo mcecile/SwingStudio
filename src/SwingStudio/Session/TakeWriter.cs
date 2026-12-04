@@ -16,7 +16,8 @@ public static class TakeWriter
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase
     };
 
-    public static void Write(
+    /// <summary>Computes exact impact time (~50-80 ms) so playback can begin immediately while MP4 encoding runs in the background.</summary>
+    public static double ResolveContact(
         SwingSession session,
         FrameSlice cameraA,
         FrameSlice cameraB,
@@ -25,22 +26,68 @@ public static class TakeWriter
         double triggerMs,
         double triggerThreshold)
     {
-        Directory.CreateDirectory(session.FolderPath);
         var takeLengthMs = LastTime(cameraA, cameraB, audio, windowStartMs);
-        WriteAudio(session, audio, windowStartMs, takeLengthMs, triggerMs, triggerThreshold);
+        double anchorMs;
+        if (audio.Format is WaveFormat format && audio.Packets.Count > 0)
+        {
+            var mono = ToMono(audio, format);
+            var audioStartMs = audio.Packets[0].TimeMs - windowStartMs;
+            anchorMs = ContactTime.Resolve(mono, format.SampleRate, audioStartMs, takeLengthMs, triggerMs, 0, triggerThreshold);
+        }
+        else
+        {
+            anchorMs = Math.Clamp(triggerMs, 0, Math.Max(0, takeLengthMs));
+        }
 
+        var resolved = anchorMs;
         try
         {
-            var anchorMs = session.ContactMs ?? triggerMs;
             if (VisualImpactDetector.Detect(cameraA, cameraB, windowStartMs, anchorMs) is double visualMs)
             {
-                session.ContactMs = Math.Clamp(visualMs, 0, Math.Max(0, takeLengthMs));
+                resolved = Math.Clamp(visualMs, 0, Math.Max(0, takeLengthMs));
             }
         }
         catch (Exception ex)
         {
             Log.Warn("Visual impact detection failed; keeping trigger/audio contact time.", ex);
         }
+
+        session.ContactMs = resolved;
+        return resolved;
+    }
+
+    public static void Write(
+        SwingSession session,
+        FrameSlice cameraA,
+        FrameSlice cameraB,
+        AudioSlice audio,
+        double windowStartMs,
+        double triggerMs,
+        double triggerThreshold,
+        bool contactAlreadyResolved = false)
+    {
+        Directory.CreateDirectory(session.FolderPath);
+        var takeLengthMs = LastTime(cameraA, cameraB, audio, windowStartMs);
+        WriteAudio(session, audio, windowStartMs, takeLengthMs, triggerMs, triggerThreshold, !contactAlreadyResolved);
+
+        if (!contactAlreadyResolved)
+        {
+            try
+            {
+                var anchorMs = session.ContactMs ?? triggerMs;
+                if (VisualImpactDetector.Detect(cameraA, cameraB, windowStartMs, anchorMs) is double visualMs)
+                {
+                    session.ContactMs = Math.Clamp(visualMs, 0, Math.Max(0, takeLengthMs));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("Visual impact detection failed; keeping trigger/audio contact time.", ex);
+            }
+        }
+
+        var enhanceA = !BaslerCameras.IsBaslerPath(session.CameraADevicePath);
+        var enhanceB = !BaslerCameras.IsBaslerPath(session.CameraBDevicePath);
 
         if (cameraA.Frames.Count > 0 && cameraB.Frames.Count > 0)
         {
@@ -50,7 +97,7 @@ public static class TakeWriter
             {
                 try
                 {
-                    modeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs);
+                    modeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs, enhanceB);
                 }
                 catch (Exception ex)
                 {
@@ -67,7 +114,7 @@ public static class TakeWriter
             Exception? errorA = null;
             try
             {
-                session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs);
+                session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs, enhanceA);
             }
             catch (Exception ex)
             {
@@ -92,14 +139,14 @@ public static class TakeWriter
         }
         else
         {
-            session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs);
-            session.AchievedModeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs);
+            session.AchievedModeA = WriteCamera(session, cameraA, SwingSession.CameraAVideoFileName, SwingSession.CameraATimestampsFileName, windowStartMs, enhanceA);
+            session.AchievedModeB = WriteCamera(session, cameraB, SwingSession.CameraBVideoFileName, SwingSession.CameraBTimestampsFileName, windowStartMs, enhanceB);
         }
 
         File.WriteAllText(Path.Combine(session.FolderPath, SwingSession.ManifestFileName), JsonSerializer.Serialize(session, JsonOptions));
     }
 
-    private static void WriteAudio(SwingSession session, AudioSlice audio, double windowStartMs, double takeLengthMs, double triggerMs, double triggerThreshold)
+    private static void WriteAudio(SwingSession session, AudioSlice audio, double windowStartMs, double takeLengthMs, double triggerMs, double triggerThreshold, bool computeContact)
     {
         if (audio.Format is not WaveFormat format || audio.Packets.Count == 0)
         {
@@ -108,7 +155,11 @@ public static class TakeWriter
                 Log.Warn("The take has no audio; contact uses the trigger time.");
             }
 
-            session.ContactMs = Math.Clamp(triggerMs, 0, Math.Max(0, takeLengthMs));
+            if (computeContact)
+            {
+                session.ContactMs = Math.Clamp(triggerMs, 0, Math.Max(0, takeLengthMs));
+            }
+
             return;
         }
 
@@ -116,7 +167,10 @@ public static class TakeWriter
         var audioStartMs = audio.Packets[0].TimeMs - windowStartMs;
         session.SampleRate = format.SampleRate;
         session.AudioStartMs = audioStartMs;
-        session.ContactMs = ContactTime.Resolve(mono, format.SampleRate, audioStartMs, takeLengthMs, triggerMs, 0, triggerThreshold);
+        if (computeContact)
+        {
+            session.ContactMs = ContactTime.Resolve(mono, format.SampleRate, audioStartMs, takeLengthMs, triggerMs, 0, triggerThreshold);
+        }
 
         var pcmFormat = new WaveFormat(format.SampleRate, 16, format.Channels);
         using var writer = new WaveFileWriter(Path.Combine(session.FolderPath, SwingSession.MicrophoneFileName), pcmFormat);
@@ -127,7 +181,7 @@ public static class TakeWriter
         }
     }
 
-    private static CaptureMode? WriteCamera(SwingSession session, FrameSlice frames, string videoName, string timestampName, double windowStartMs)
+    private static CaptureMode? WriteCamera(SwingSession session, FrameSlice frames, string videoName, string timestampName, double windowStartMs, bool enhanceLook)
     {
         if (frames.Frames.Count == 0)
         {
@@ -155,8 +209,20 @@ public static class TakeWriter
                     source = resizedBuffer;
                 }
 
-                FrameLook.ApplyBgr(source, grayBuffer, bgrBuffer);
-                writer.Write(bgrBuffer);
+                if (enhanceLook)
+                {
+                    FrameLook.ApplyBgr(source, grayBuffer, bgrBuffer);
+                    writer.Write(bgrBuffer);
+                }
+                else if (source.Channels() == 1)
+                {
+                    Cv2.CvtColor(source, bgrBuffer, ColorConversionCodes.GRAY2BGR);
+                    writer.Write(bgrBuffer);
+                }
+                else
+                {
+                    writer.Write(source);
+                }
             }
         }
 

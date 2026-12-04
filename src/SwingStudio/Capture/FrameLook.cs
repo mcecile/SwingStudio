@@ -21,6 +21,23 @@ public static class FrameLook
         return lifted;
     }
 
+    /// <summary>Fast single-pass LUT lift without Gaussian blur, safe to run on the UI playback thread.</summary>
+    public static Mat ApplyGrayFast(Mat frame)
+    {
+        var lifted = new Mat();
+        if (frame.Channels() == 1)
+        {
+            Cv2.LUT(frame, Lut, lifted);
+        }
+        else
+        {
+            using var gray = ToGray(frame);
+            Cv2.LUT(gray, Lut, lifted);
+        }
+
+        return lifted;
+    }
+
     public static void ApplyGray(Mat frame, Mat destination)
     {
         using var lifted = new Mat();
