@@ -186,6 +186,13 @@ public static class BaslerCameras
                 }
                 catch (Exception ex) when (isCurrent())
                 {
+                    if (!camera.IsConnected || ex.Message.Contains("removed", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Warn($"{label} Basler camera was disconnected: {ex.Message}");
+                        onError("Basler camera was disconnected.");
+                        break;
+                    }
+
                     Log.Warn($"{label} Basler grab exception: {ex.Message}");
                     continue;
                 }

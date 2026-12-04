@@ -333,26 +333,15 @@ public partial class BaslerSettingsWindow : Window
         {
             _latest = await _applyLive(patch);
             SavedPatch = PatchFromSnapshot(_latest);
-            DialogResult = true;
+            if (IsVisible)
+            {
+                DialogResult = true;
+            }
         }
         catch (Exception ex)
         {
             MessageBox.Show(this, ex.Message, "Basler Camera Settings", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
-    }
-
-    private async void Cancel_Click(object sender, RoutedEventArgs e)
-    {
-        _applyTimer.Stop();
-        try
-        {
-            await _applyLive(PatchFromSnapshot(_initial));
-        }
-        catch
-        {
-        }
-
-        DialogResult = false;
     }
 
     private static int Align(int value, int min, int max, int increment)
