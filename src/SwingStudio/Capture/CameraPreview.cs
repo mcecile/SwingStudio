@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -16,9 +17,11 @@ public sealed class CameraPreview : IDisposable
     private readonly Action _onStalled;
     private readonly string _label;
     private readonly SemaphoreSlim _captureGate = new(1, 1);
+    private readonly ConcurrentQueue<BaslerSettingsRequest> _baslerRequests = new();
     private Thread? _thread;
     private int _generation;
     private volatile bool _showSettings;
+    private volatile bool _isBasler;
     private Action<IReadOnlyDictionary<string, double>>? _onSettingsSaved;
     private double _measuredFps;
     private VideoCapture? _dialogCapture;
@@ -43,16 +46,38 @@ public sealed class CameraPreview : IDisposable
     {
         _showSettings = false;
         _reportedSlow = false;
+        _isBasler = BaslerCameras.IsBaslerPath(devicePath);
+        DrainBaslerRequests();
         var generation = Interlocked.Increment(ref _generation);
         var thread = new Thread(() => CaptureLoop(index, width, height, framesPerSecond, fourCc, devicePath, controls, onCaptured, generation))
         {
             IsBackground = true,
-            Name = "CameraPreview",
+            Name = _isBasler ? "BaslerCameraPreview" : "CameraPreview",
             Priority = ThreadPriority.AboveNormal
         };
         thread.SetApartmentState(ApartmentState.STA);
         _thread = thread;
         thread.Start();
+    }
+
+    public Task<BaslerCameraSettingsSnapshot> RequestBaslerSettingsAsync(BaslerCameraSettingsPatch? patch = null)
+    {
+        if (!_isBasler || _thread is not { IsAlive: true })
+        {
+            return Task.FromException<BaslerCameraSettingsSnapshot>(new InvalidOperationException("The Basler camera is not open."));
+        }
+
+        var request = new BaslerSettingsRequest { Patch = patch };
+        _baslerRequests.Enqueue(request);
+        return request.Completion.Task;
+    }
+
+    private void DrainBaslerRequests()
+    {
+        while (_baslerRequests.TryDequeue(out var pending))
+        {
+            pending.Completion.TrySetCanceled();
+        }
     }
 
     public bool RequestSettings(Action<IReadOnlyDictionary<string, double>> onSaved)
@@ -143,7 +168,14 @@ public sealed class CameraPreview : IDisposable
         {
             if (IsCurrent(generation))
             {
-                ReadFrames(index, width, height, framesPerSecond, fourCc, devicePath, controls, onCaptured, generation);
+                if (BaslerCameras.IsBaslerPath(devicePath))
+                {
+                    ReadBaslerFrames(devicePath!, controls, onCaptured, generation);
+                }
+                else
+                {
+                    ReadFrames(index, width, height, framesPerSecond, fourCc, devicePath, controls, onCaptured, generation);
+                }
             }
         }
         catch (Exception ex)
@@ -153,7 +185,81 @@ public sealed class CameraPreview : IDisposable
         }
         finally
         {
+            DrainBaslerRequests();
             _captureGate.Release();
+        }
+    }
+
+    private void ReadBaslerFrames(string devicePath, IReadOnlyDictionary<string, double>? controls, Action<Mat>? onCaptured, int generation)
+    {
+        using var previewGray = new Mat();
+        using var previewLook = new Mat();
+        using var previewDone = new ManualResetEventSlim(true);
+        var previewBusy = 0;
+
+        try
+        {
+            BaslerCameras.RunCaptureLoop(
+                _label,
+                devicePath,
+                controls,
+                () => IsCurrent(generation),
+                onCaptured,
+                (monoMat, fps) =>
+                {
+                    if (Interlocked.CompareExchange(ref previewBusy, 1, 0) != 0)
+                    {
+                        return;
+                    }
+
+                    monoMat.CopyTo(previewGray);
+                    var frameWidth = monoMat.Width;
+                    var frameHeight = monoMat.Height;
+                    previewDone.Reset();
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        try
+                        {
+                            if (!IsCurrent(generation))
+                            {
+                                return;
+                            }
+
+                            FrameLook.ApplyGray(previewGray, previewLook);
+                            var bitmap = ToBitmap(previewLook, PixelFormats.Gray8);
+                            _dispatcher.BeginInvoke(() =>
+                            {
+                                if (IsCurrent(generation))
+                                {
+                                    _onFrame(bitmap, frameWidth, frameHeight, fps);
+                                }
+                            });
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warn($"{_label} preview frame update failed.", ex);
+                        }
+                        finally
+                        {
+                            Volatile.Write(ref previewBusy, 0);
+                            previewDone.Set();
+                        }
+                    });
+                },
+                fps => _measuredFps = fps,
+                message => ReportError(generation, message),
+                () => _dispatcher.BeginInvoke(() =>
+                {
+                    if (IsCurrent(generation))
+                    {
+                        _onStalled();
+                    }
+                }),
+                () => _baslerRequests.TryDequeue(out var req) ? req : null);
+        }
+        finally
+        {
+            previewDone.Wait();
         }
     }
 

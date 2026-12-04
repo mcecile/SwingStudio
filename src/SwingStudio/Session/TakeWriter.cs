@@ -139,7 +139,7 @@ public static class TakeWriter
         var height = first.Height;
         var span = frames.Frames[^1].TimeMs - frames.Frames[0].TimeMs;
         var fps = span > 1 ? (frames.Frames.Count - 1) * 1000d / span : 30;
-        fps = Math.Clamp(fps, 1, 240);
+        fps = Math.Clamp(fps, 1, 500);
         var path = Path.Combine(session.FolderPath, videoName);
         using (var resizedBuffer = new Mat())
         using (var grayBuffer = new Mat())

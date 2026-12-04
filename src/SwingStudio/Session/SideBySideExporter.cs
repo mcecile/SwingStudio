@@ -44,10 +44,22 @@ public static class SideBySideExporter
             }
 
             var hasBoth = framesA.Count > 0 && framesB.Count > 0;
-            var primary = framesA.Count > 0 ? framesA : framesB;
-            var paneH = MakeEven(primary[0].Frame.Height);
+            var hA = framesA.Count > 0 ? framesA[0].Frame.Height : 0;
+            var hB = framesB.Count > 0 ? framesB[0].Frame.Height : 0;
+            var paneH = MakeEven(Math.Min(720, Math.Max(hA, hB)));
             var paneAW = framesA.Count > 0 ? MakeEven((int)Math.Round(framesA[0].Frame.Width * (paneH / (double)framesA[0].Frame.Height))) : 0;
             var paneBW = framesB.Count > 0 ? MakeEven((int)Math.Round(framesB[0].Frame.Width * (paneH / (double)framesB[0].Frame.Height))) : 0;
+
+            // Keep combined width <= 1920 so 60 fps H.264 stays within Main Profile Level 4.2 for mobile/coach playback.
+            var totalW = hasBoth ? paneAW + paneBW : Math.Max(paneAW, paneBW);
+            if (totalW > 1920)
+            {
+                var scale = 1920d / totalW;
+                paneH = MakeEven((int)Math.Floor(paneH * scale));
+                paneAW = framesA.Count > 0 ? MakeEven((int)Math.Floor(paneAW * scale)) : 0;
+                paneBW = framesB.Count > 0 ? MakeEven((int)Math.Floor(paneBW * scale)) : 0;
+            }
+
             var outW = MakeEven(hasBoth ? paneAW + paneBW : Math.Max(paneAW, paneBW));
             var outH = paneH;
 

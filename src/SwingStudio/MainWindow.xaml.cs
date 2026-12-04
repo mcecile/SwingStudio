@@ -2201,7 +2201,7 @@ public partial class MainWindow : Window
         stats.Text = "Opening…";
         gear.IsEnabled = true;
         tools.Visibility = Visibility.Visible;
-        if (isA)
+        if (!BaslerCameras.IsBaslerPath(path))
         {
             try
             {
@@ -2209,13 +2209,21 @@ public partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                Log.Warn($"Camera A did not list its capture modes.", ex);
+                Log.Warn($"{label} did not list its capture modes.", ex);
                 CameraModeLister.Remember(path, []);
             }
         }
 
         _settings.CameraControls.TryGetValue(path, out var controls);
-        Log.Info($"{label} opening {camera.Name} (DirectShow index {camera.Index}), requesting {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, {controls?.Count ?? 0} saved control value(s).");
+        if (BaslerCameras.IsBaslerPath(path))
+        {
+            Log.Info($"{label} opening {camera.Name} (serial {BaslerCameras.SerialFromPath(path)}), {controls?.Count ?? 0} saved control value(s).");
+        }
+        else
+        {
+            Log.Info($"{label} opening {camera.Name} (DirectShow index {camera.Index}), requesting {_settings.CaptureWidth}x{_settings.CaptureHeight} {_settings.CaptureFramesPerSecond:0.##} fps {_settings.CaptureFourCc}, {controls?.Count ?? 0} saved control value(s).");
+        }
+
         preview.Start(camera.Index, _settings.CaptureWidth, _settings.CaptureHeight, _settings.CaptureFramesPerSecond, _settings.CaptureFourCc, path, controls, frame =>
         {
             ring.Add(_clock.ElapsedMilliseconds, frame, RetentionSeconds());
@@ -2243,6 +2251,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (BaslerCameras.IsBaslerPath(path))
+        {
+            _ = OpenBaslerSettingsAsync(isA, path, preview);
+            return;
+        }
+
         var opened = preview.RequestSettings(values =>
         {
             _settings.CameraControls[path] = new Dictionary<string, double>(values);
@@ -2253,6 +2267,34 @@ public partial class MainWindow : Window
         if (!opened)
         {
             StatusDetail.Text = "The camera is not open.";
+        }
+    }
+
+    private async Task OpenBaslerSettingsAsync(bool isA, string path, CameraPreview preview)
+    {
+        var label = isA ? "Camera A" : "Camera B";
+        BaslerCameraSettingsSnapshot snapshot;
+        try
+        {
+            snapshot = await preview.RequestBaslerSettingsAsync();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"{label} Basler settings could not be read: {ex.Message}");
+            StatusDetail.Text = "The Basler camera is not open yet.";
+            return;
+        }
+
+        var friendly = isA ? _settings.CameraAFriendlyName : _settings.CameraBFriendlyName;
+        var title = string.IsNullOrWhiteSpace(friendly) ? $"{label} (Basler)" : $"{label} — {friendly}";
+        var dialog = new BaslerSettingsWindow(title, snapshot, patch => preview.RequestBaslerSettingsAsync(patch)) { Owner = this };
+        if (dialog.ShowDialog() == true && dialog.SavedPatch is { } saved)
+        {
+            var values = BaslerCameras.ToControlDictionary(saved);
+            _settings.CameraControls[path] = values;
+            SettingsStore.Save(_settings);
+            Log.Info($"{label} Basler settings saved: {saved.Width}x{saved.Height} (offset {saved.OffsetX},{saved.OffsetY}), exposure {saved.ExposureUs:0} us, gain {saved.GainDb:0.0} dB, flip=({saved.ReverseX},{saved.ReverseY}).");
+            StatusDetail.Text = "Basler camera settings saved.";
         }
     }
 

@@ -46,6 +46,11 @@ public static class CameraEnumerator
             Marshal.ReleaseComObject(devEnum);
         }
 
+        foreach (var basler in BaslerCameras.Enumerate())
+        {
+            cameras.Add(basler);
+        }
+
         var nameCounts = cameras
             .GroupBy(camera => camera.Name, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Count(), StringComparer.OrdinalIgnoreCase);

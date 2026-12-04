@@ -35,8 +35,7 @@ public partial class SettingsWindow : Window
         SwingsToKeep.Text = Math.Clamp(settings.SwingsToKeep <= 0 ? 10 : settings.SwingsToKeep, 1, 50).ToString(CultureInfo.InvariantCulture);
 
         PopulateCameras(settings.CameraADevicePath, settings.CameraAFriendlyName, settings.CameraBDevicePath, settings.CameraBFriendlyName);
-        PopulateCaptureModes(settings.CameraADevicePath, settings.CameraAFriendlyName,
-            settings.CaptureWidth, settings.CaptureHeight, settings.CaptureFramesPerSecond, settings.CaptureFourCc);
+        RefreshCaptureModesForSelectedCameras();
     }
 
     private void PopulateCameras(string? pathA, string? nameA, string? pathB, string? nameB)
@@ -113,7 +112,7 @@ public partial class SettingsWindow : Window
 
         _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
         _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
-        RefreshCaptureModesForSelectedCameraA();
+        RefreshCaptureModesForSelectedCameras();
     }
 
     private void CameraBList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -131,11 +130,11 @@ public partial class SettingsWindow : Window
             _suppressCameraSelection = true;
             SelectCamera(CameraAList, _previousCameraBPath);
             _suppressCameraSelection = false;
-            RefreshCaptureModesForSelectedCameraA();
         }
 
         _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
         _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
+        RefreshCaptureModesForSelectedCameras();
     }
 
     private void SwapCameras_Click(object sender, RoutedEventArgs e)
@@ -148,25 +147,32 @@ public partial class SettingsWindow : Window
         _previousCameraAPath = SelectedCamera(CameraAList)?.DevicePath;
         _previousCameraBPath = SelectedCamera(CameraBList)?.DevicePath;
         _suppressCameraSelection = false;
-        RefreshCaptureModesForSelectedCameraA();
+        RefreshCaptureModesForSelectedCameras();
     }
 
-    private void RefreshCaptureModesForSelectedCameraA()
+    private void RefreshCaptureModesForSelectedCameras()
     {
         var selectedA = SelectedCamera(CameraAList);
+        var selectedB = SelectedCamera(CameraBList);
+        var usbCamera = !string.IsNullOrEmpty(selectedA?.DevicePath) && !BaslerCameras.IsBaslerPath(selectedA.DevicePath)
+            ? selectedA
+            : (!string.IsNullOrEmpty(selectedB?.DevicePath) && !BaslerCameras.IsBaslerPath(selectedB.DevicePath) ? selectedB : null);
+        var hasBasler = BaslerCameras.IsBaslerPath(selectedA?.DevicePath) || BaslerCameras.IsBaslerPath(selectedB?.DevicePath);
+
         var currentMode = CaptureModeList.SelectedItem as CaptureMode;
         PopulateCaptureModes(
-            selectedA?.DevicePath,
-            selectedA?.FriendlyName,
+            usbCamera?.DevicePath,
+            usbCamera?.FriendlyName,
+            hasBasler,
             currentMode?.Width ?? _settings.CaptureWidth,
             currentMode?.Height ?? _settings.CaptureHeight,
             currentMode?.FramesPerSecond ?? _settings.CaptureFramesPerSecond,
             currentMode?.FourCc ?? _settings.CaptureFourCc);
     }
 
-    private void PopulateCaptureModes(string? cameraAPath, string? cameraAName, int width, int height, double fps, string fourCc)
+    private void PopulateCaptureModes(string? usbPath, string? usbName, bool hasBasler, int width, int height, double fps, string fourCc)
     {
-        var offered = CameraModeLister.Recall(cameraAPath).ToList();
+        var offered = CameraModeLister.Recall(usbPath).ToList();
         var cameraReportedModes = offered.Count > 0;
         var selected = offered.FirstOrDefault(mode => mode.Matches(width, height, fps, fourCc));
         if (selected is null)
@@ -184,20 +190,25 @@ public partial class SettingsWindow : Window
 
         CaptureModeList.ItemsSource = offered;
         CaptureModeList.SelectedItem = selected;
-        CaptureModeHint.Text = CaptureModeNote(cameraAPath, cameraAName, cameraReportedModes);
+        CaptureModeHint.Text = CaptureModeNote(usbPath, usbName, hasBasler, cameraReportedModes);
     }
 
-    private static string CaptureModeNote(string? cameraAPath, string? cameraAName, bool cameraReportedModes)
+    private static string CaptureModeNote(string? usbPath, string? usbName, bool hasBasler, bool cameraReportedModes)
     {
-        if (string.IsNullOrEmpty(cameraAPath))
+        if (string.IsNullOrEmpty(usbPath))
         {
-            return "Assign Camera A to list its modes. Both cameras use the mode you pick.";
+            return hasBasler
+                ? "Basler cameras configure resolution/crop via each pane's gear icon."
+                : "Assign a USB camera to list its modes.";
         }
 
-        var name = string.IsNullOrEmpty(cameraAName) ? "Camera A" : cameraAName;
+        var name = string.IsNullOrEmpty(usbName) ? "USB camera" : usbName;
+        var suffix = hasBasler
+            ? "Applies to USB cameras; configure Basler crop/exposure via its gear icon."
+            : "Both cameras use the mode you pick.";
         return cameraReportedModes
-            ? $"Modes from {name}. Both cameras use the mode you pick."
-            : $"{name} has not reported its modes yet. Both cameras use the mode you pick.";
+            ? $"Modes from {name}. {suffix}"
+            : $"{name} has not reported its modes yet. {suffix}";
     }
 
     private void TriggerSourceList_SelectionChanged(object sender, SelectionChangedEventArgs e)
