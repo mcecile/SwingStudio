@@ -3,7 +3,7 @@ using SwingStudio.Capture;
 
 namespace SwingStudio.Session;
 
-/// <summary>Refines impact time by detecting the exact frame the golf ball leaves its resting spot on the mat.</summary>
+/// <summary>Refines impact time by detecting the exact frame the golf ball leaves its resting spot on the mat, and syncs per-camera capture latency skew.</summary>
 public static class VisualImpactDetector
 {
     private readonly record struct CameraHit(double LastPresentMs, double FirstGoneMs, double Score, Point Center)
@@ -18,14 +18,39 @@ public static class VisualImpactDetector
 
         if (hitA is { } a && hitB is { } b)
         {
-            var lo = Math.Max(a.LastPresentMs, b.LastPresentMs);
-            var hi = Math.Min(a.FirstGoneMs, b.FirstGoneMs);
-            var fused = lo <= hi + 12
-                ? (lo + hi) * 0.5
-                : (a.Score >= b.Score ? a.MidpointMs : b.MidpointMs);
+            var diffMs = a.MidpointMs - b.MidpointMs;
+            if (Math.Abs(diffMs) <= 65)
+            {
+                // Pick the lower-latency / closer-to-trigger camera as reference (e.g. native USB3 Basler arrives right on ProTee's trigger,
+                // whereas DirectShow MJPG cameras can buffer 10-40 ms behind), then shift the lagging camera so both hit impact simultaneously.
+                var useBAsRef = Math.Abs(b.MidpointMs - triggerMs) <= Math.Abs(a.MidpointMs - triggerMs);
+                var reference = useBAsRef ? b.MidpointMs : a.MidpointMs;
+                if (Math.Abs(diffMs) >= 2.0)
+                {
+                    if (useBAsRef)
+                    {
+                        cameraA.ShiftTimestamps(-diffMs);
+                        Log.Info($"Visual impact detected at {reference:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}] shifted {-diffMs:+0.1;-0.1} ms to sync with B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
+                    }
+                    else
+                    {
+                        cameraB.ShiftTimestamps(diffMs);
+                        Log.Info($"Visual impact detected at {reference:0.1} ms (trigger {triggerMs:0.1} ms; B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}] shifted {diffMs:+0.1;-0.1} ms to sync with A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}]).");
+                    }
+                }
+                else
+                {
+                    var avg = (a.MidpointMs + b.MidpointMs) * 0.5;
+                    Log.Info($"Visual impact detected at {avg:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}], B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
+                    return Math.Round(avg, 1);
+                }
 
-            Log.Info($"Visual impact detected at {fused:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}], B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
-            return Math.Round(fused, 1);
+                return Math.Round(reference, 1);
+            }
+
+            var chosen = a.Score >= b.Score ? a.MidpointMs : b.MidpointMs;
+            Log.Info($"Visual impact detected at {chosen:0.1} ms (trigger {triggerMs:0.1} ms; A=[{a.LastPresentMs:0.1}..{a.FirstGoneMs:0.1}], B=[{b.LastPresentMs:0.1}..{b.FirstGoneMs:0.1}]).");
+            return Math.Round(chosen, 1);
         }
 
         if (hitA is { } onlyA)
@@ -63,7 +88,9 @@ public static class VisualImpactDetector
         }
 
         double frameArea = w * h;
-        var preMaxMs = Math.Max(400, triggerMs - 300);
+        // Sample pre-impact reference during the backswing (club is up in the air, leaving the ball isolated on the mat).
+        var preMinMs = Math.Max(100, triggerMs - 700);
+        var preMaxMs = Math.Max(preMinMs + 150, triggerMs - 150);
         var postMinMs = triggerMs + 150;
 
         var preIndices = new List<int>();
@@ -71,7 +98,7 @@ public static class VisualImpactDetector
         for (var i = 0; i < frames.Count; i++)
         {
             var ms = frames[i].TimeMs - windowStartMs;
-            if (ms >= 100 && ms <= preMaxMs)
+            if (ms >= preMinMs && ms <= preMaxMs)
             {
                 preIndices.Add(i);
             }
@@ -98,104 +125,152 @@ public static class VisualImpactDetector
         var roi = new Rect(roiX, roiY, roiW, roiH);
 
         using var diffRoi = new Mat(diff, roi);
-        using var mask = new Mat();
-        Cv2.Threshold(diffRoi, mask, 28, 255, ThresholdTypes.Binary);
-
-        using var labels = new Mat();
-        using var stats = new Mat();
-        using var centroids = new Mat();
-        var labelCount = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids);
-
         var minArea = Math.Max(8, (int)(frameArea * 0.00003));
-        var maxArea = Math.Max(250, (int)(frameArea * 0.0018));
+        var maxArea = Math.Max(250, (int)(frameArea * 0.0020));
 
-        var searchStart = triggerMs - 200;
-        var searchEnd = triggerMs + 200;
+        var searchStart = triggerMs - 150;
+        var searchEnd = triggerMs + 150;
         CameraHit? best = null;
 
-        for (var label = 1; label < labelCount; label++)
+        // Multi-threshold scan isolates a bright golf ball (diff 150-220) even when faint mat shadows (diff 25-35) surround it.
+        foreach (var diffThresh in new[] { 140, 110, 75, 48, 28 })
         {
-            var area = stats.Get<int>(label, (int)ConnectedComponentsTypes.Area);
-            if (area < minArea || area > maxArea)
+            using var mask = new Mat();
+            Cv2.Threshold(diffRoi, mask, diffThresh, 255, ThresholdTypes.Binary);
+
+            using var labels = new Mat();
+            using var stats = new Mat();
+            using var centroids = new Mat();
+            var labelCount = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids);
+
+            for (var label = 1; label < labelCount; label++)
             {
-                continue;
-            }
-
-            var bw = stats.Get<int>(label, (int)ConnectedComponentsTypes.Width);
-            var bh = stats.Get<int>(label, (int)ConnectedComponentsTypes.Height);
-            var aspect = bw / (double)Math.Max(1, bh);
-            if (aspect < 0.45 || aspect > 2.2)
-            {
-                continue;
-            }
-
-            var fill = area / (double)(bw * bh);
-            if (fill < 0.40)
-            {
-                continue;
-            }
-
-            var cx = roiX + (int)Math.Round(centroids.Get<double>(label, 0));
-            var cy = roiY + (int)Math.Round(centroids.Get<double>(label, 1));
-            var rad = Math.Max(3, (int)Math.Ceiling(Math.Max(bw, bh) * 0.6));
-            var innerRect = ClampedRect(cx, cy, rad, w, h);
-            var outerRect = ClampedRect(cx, cy, rad * 3, w, h);
-
-            using var preInner = new Mat(preRef, innerRect);
-            using var postInner = new Mat(postRef, innerRect);
-            using var preOuter = new Mat(preRef, outerRect);
-            Cv2.MinMaxLoc(preInner, out double _, out double preMax);
-            Cv2.MinMaxLoc(postInner, out double _, out double postMax);
-            var outerMean = Cv2.Mean(preOuter).Val0;
-
-            var drop = preMax - postMax;
-            var contrast = preMax - outerMean;
-            if (preMax < 80 || drop < 35 || contrast < 25)
-            {
-                continue;
-            }
-
-            var series = new List<(double Ms, double Val)>();
-            for (var i = 0; i < frames.Count; i++)
-            {
-                var ms = frames[i].TimeMs - windowStartMs;
-                if (ms < searchStart || ms > searchEnd)
+                var area = stats.Get<int>(label, (int)ConnectedComponentsTypes.Area);
+                if (area < minArea || area > maxArea)
                 {
                     continue;
                 }
 
-                var val = MaxPatchBrightness(frames[i].Frame, innerRect, w, h);
-                series.Add((ms, val));
-            }
+                var bw = stats.Get<int>(label, (int)ConnectedComponentsTypes.Width);
+                var bh = stats.Get<int>(label, (int)ConnectedComponentsTypes.Height);
+                var aspect = bw / (double)Math.Max(1, bh);
+                if (aspect < 0.45 || aspect > 2.2)
+                {
+                    continue;
+                }
 
-            if (series.Count < 4)
-            {
-                continue;
-            }
+                var fill = area / (double)(bw * bh);
+                if (fill < 0.40)
+                {
+                    continue;
+                }
 
-            var threshold = postMax + drop * 0.45;
-            var k = series.Count - 1;
-            var goneTail = 0;
-            while (k >= 0 && series[k].Val < threshold)
-            {
-                goneTail++;
-                k--;
-            }
+                var cx = roiX + (int)Math.Round(centroids.Get<double>(label, 0));
+                var cy = roiY + (int)Math.Round(centroids.Get<double>(label, 1));
+                var rad = Math.Max(2, (int)Math.Ceiling(Math.Min(bw, bh) * 0.45));
+                var innerRect = ClampedRect(cx, cy, rad, w, h);
+                var outerRect = ClampedRect(cx, cy, Math.Max(6, rad * 3), w, h);
 
-            if (goneTail < 2 || k < 1 || series[k - 1].Val < threshold)
-            {
-                continue;
-            }
+                using var preInner = new Mat(preRef, innerRect);
+                using var postInner = new Mat(postRef, innerRect);
+                using var preOuter = new Mat(preRef, outerRect);
+                Cv2.MinMaxLoc(preInner, out double _, out double preMax);
+                Cv2.MinMaxLoc(postInner, out double _, out double postMax);
+                var outerMean = Cv2.Mean(preOuter).Val0;
 
-            var lastPresentMs = series[k].Ms;
-            var firstGoneMs = series[k + 1].Ms;
-            var midMs = (lastPresentMs + firstGoneMs) * 0.5;
-            var dtFromTrigger = Math.Abs(midMs - triggerMs);
-            var score = drop * contrast * fill / (1.0 + dtFromTrigger / 100.0);
+                var drop = preMax - postMax;
+                var contrast = preMax - outerMean;
+                if (preMax < 80 || drop < 35 || contrast < 25)
+                {
+                    continue;
+                }
 
-            if (best is null || score > best.Value.Score)
-            {
-                best = new CameraHit(lastPresentMs, firstGoneMs, score, new Point(cx, cy));
+                var series = new List<(double Ms, double Val)>();
+                for (var i = 0; i < frames.Count; i++)
+                {
+                    var ms = frames[i].TimeMs - windowStartMs;
+                    if (ms < searchStart || ms > searchEnd)
+                    {
+                        continue;
+                    }
+
+                    var val = MaxPatchBrightness(frames[i].Frame, innerRect, w, h);
+                    series.Add((ms, val));
+                }
+
+                if (series.Count < 6)
+                {
+                    continue;
+                }
+
+                var threshold = postMax + drop * 0.45;
+                var startPresent = 0;
+                for (var i = 0; i < Math.Min(5, series.Count); i++)
+                {
+                    if (series[i].Val >= threshold)
+                    {
+                        startPresent++;
+                    }
+                }
+
+                var endGone = 0;
+                for (var i = Math.Max(0, series.Count - 5); i < series.Count; i++)
+                {
+                    if (series[i].Val < threshold)
+                    {
+                        endGone++;
+                    }
+                }
+
+                if (startPresent < 3 || endGone < 3)
+                {
+                    continue;
+                }
+
+                // Scan forward to catch the exact first frame the ball leaves its spot,
+                // ignoring any brief 5-20 ms bright spike when a white-taped clubhead/shaft sweeps across right afterward.
+                var dropIdx = -1;
+                for (var i = 1; i < series.Count - 2; i++)
+                {
+                    if (series[i - 1].Val >= threshold && series[i].Val < threshold)
+                    {
+                        var later = 0;
+                        var gone = 0;
+                        for (var j = i; j < series.Count; j++)
+                        {
+                            if (series[j].Ms >= series[i].Ms + 30)
+                            {
+                                later++;
+                                if (series[j].Val < threshold)
+                                {
+                                    gone++;
+                                }
+                            }
+                        }
+
+                        if (later == 0 || gone >= later * 0.80)
+                        {
+                            dropIdx = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (dropIdx < 1)
+                {
+                    continue;
+                }
+
+                var lastPresentMs = series[dropIdx - 1].Ms;
+                var firstGoneMs = series[dropIdx].Ms;
+                var midMs = (lastPresentMs + firstGoneMs) * 0.5;
+                var dtFromTrigger = Math.Abs(midMs - triggerMs);
+                var score = drop * contrast * fill / (1.0 + dtFromTrigger / 80.0);
+
+                if (best is null || score > best.Value.Score)
+                {
+                    best = new CameraHit(lastPresentMs, firstGoneMs, score, new Point(cx, cy));
+                }
             }
         }
 

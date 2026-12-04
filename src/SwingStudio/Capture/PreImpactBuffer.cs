@@ -198,6 +198,20 @@ public sealed class FrameSlice : IDisposable
         return copy;
     }
 
+    public void ShiftTimestamps(double deltaMs)
+    {
+        if (Math.Abs(deltaMs) < 0.05)
+        {
+            return;
+        }
+
+        for (var i = 0; i < Frames.Count; i++)
+        {
+            var frame = Frames[i];
+            Frames[i] = new FrameRing.TimedFrame(frame.TimeMs + deltaMs, frame.Shared);
+        }
+    }
+
     public void Dispose()
     {
         foreach (var frame in Frames)

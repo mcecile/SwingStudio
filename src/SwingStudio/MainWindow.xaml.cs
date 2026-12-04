@@ -1139,25 +1139,27 @@ public partial class MainWindow : Window
             Keep = keep,
             SessionRoot = sessionRoot
         };
-        var playA = framesA.Retain();
-        var playB = framesB.Retain();
         var enhanceA = !BaslerCameras.IsBaslerPath(session.CameraADevicePath);
         var enhanceB = !BaslerCameras.IsBaslerPath(session.CameraBDevicePath);
 
         Log.Info($"Saving take: {framesA.Frames.Count} Camera A frames, {framesB.Frames.Count} Camera B frames, {audio.Packets.Count} audio packets, {(windowEnd - windowStart) / 1000:0.00} s window.");
 
-        // Resolve visual/audio impact time quickly (~50-80 ms) so auto-replay starts immediately while MP4 encoding runs in the background.
+        // Resolve visual/audio impact time and sync per-camera latency (~50-80 ms) before retaining playback slices,
+        // so auto-replay starts immediately in sync while MP4 encoding runs in the background.
         Task.Run(() =>
         {
             try
             {
-                TakeWriter.ResolveContact(session, playA, playB, audio, windowStart, triggerMs, triggerThreshold);
+                TakeWriter.ResolveContact(session, framesA, framesB, audio, windowStart, triggerMs, triggerThreshold);
                 pending.ContactResolved = true;
             }
             catch (Exception ex)
             {
                 Log.Warn("Pre-replay contact resolution failed.", ex);
             }
+
+            var playA = framesA.Retain();
+            var playB = framesB.Retain();
 
             Dispatcher.BeginInvoke(() =>
             {
